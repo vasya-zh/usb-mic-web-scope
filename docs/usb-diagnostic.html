@@ -14,8 +14,8 @@
 </head>
 <body>
 <main>
-  <button id="test">Check audio route</button>
-  <p>The OS may use the built-in mic. This test takes about four seconds and does not save audio.</p>
+  <button id="test">Check ADC Mic by ID</button>
+  <p>This test briefly opens the system input to find ADC Mic, then checks the 1 kHz tone on the selected input. No audio is saved.</p>
   <pre id="report" aria-live="polite"></pre>
 </main>
 <script>
@@ -38,18 +38,24 @@ function session(type) {
   }
 }
 
-async function snapshot(track) {
+async function snapshot(track, requestedId) {
   const { deviceId, sampleRate, channelCount } = track.getSettings();
   const inputs = (await navigator.mediaDevices.enumerateDevices())
     .filter((device) => device.kind === "audioinput");
   const matching = deviceId ? inputs.findIndex((device) => device.deviceId === deviceId) : -1;
   write(`Track: ${track.label || "(no label)"}, ${sampleRate ?? "?"} Hz, ${channelCount ?? "?"} ch`);
+  if (requestedId) write(`Track ID matches request: ${deviceId ? (deviceId === requestedId ? "yes" : "no") : "unknown"}`);
   write("Inputs: " + (inputs.map(({ label, deviceId }, index) => {
     const id = !deviceId || deviceId === "default" || deviceId === "communications" ?
       deviceId || "no ID" : "selectable ID";
     return `${label || "(no label)"} [${id}${index === matching ? ", matches track" : ""}]`;
   }).join(" · ") || "(none)"));
+  return inputs;
 }
+
+const isPico = ({ label, deviceId }) =>
+  /\badc mic\b|\brp2040\b|\bacc-mike\b/i.test(label) &&
+  deviceId && deviceId !== "default" && deviceId !== "communications";
 
 async function measure(analyser, context) {
   const data = new Float32Array(analyser.fftSize);
@@ -82,16 +88,31 @@ async function measure(analyser, context) {
 button.addEventListener("click", async () => {
   report.textContent = "";
   button.disabled = true;
-  let context, stream;
+  let context, probe, stream;
   try {
     const AudioContext = window.AudioContext || window.webkitAudioContext;
     context = new AudioContext();
     context.resume().catch(() => {});
     write("Session before capture: " + session("auto"));
-    stream = await navigator.mediaDevices.getUserMedia({ audio: {
+    const audio = {
       sampleRate: { ideal: 48000 }, channelCount: { ideal: 1 },
       autoGainControl: false, echoCancellation: false, noiseSuppression: false,
-    } });
+    };
+    probe = await navigator.mediaDevices.getUserMedia({ audio });
+    write("Discovery stream");
+    const probeTrack = probe.getAudioTracks()[0];
+    let usb = (await snapshot(probeTrack)).find(isPico);
+    if (!usb) {
+      await pause(350);
+      usb = (await snapshot(probeTrack)).find(isPico);
+    }
+    if (!usb) {
+      write("ADC Mic has no selectable ID.");
+      return;
+    }
+    write(`\nRequesting ${usb.label} by exact ID`);
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { ...audio, deviceId: { exact: usb.deviceId } } });
+    for (const track of probe.getTracks()) track.stop();
     const [track] = stream.getAudioTracks();
     const source = context.createMediaStreamSource(stream);
     const analyser = context.createAnalyser();
@@ -101,20 +122,22 @@ button.addEventListener("click", async () => {
     source.connect(analyser).connect(silent).connect(context.destination);
     write(`Web Audio: ${context.state}, ${context.sampleRate} Hz\n`);
     write("Before switching AudioSession");
-    await snapshot(track);
+    await snapshot(track, usb.deviceId);
     await measure(analyser, context);
     write("After switching AudioSession: " + session("play-and-record"));
     await pause(450);
-    await snapshot(track);
+    await snapshot(track, usb.deviceId);
     await measure(analyser, context);
   } catch (error) {
     write(`${error.name}: ${error.message}`);
   } finally {
-    if (stream) {
-      for (const track of stream.getTracks()) track.stop();
+    for (const opened of [probe, stream]) {
+      if (opened?.active) {
+        for (const track of opened.getTracks()) track.stop();
+      }
     }
     await context?.close().catch(() => {});
-    if (stream) {
+    if (probe || stream) {
       session("playback");
       session("auto");
     }

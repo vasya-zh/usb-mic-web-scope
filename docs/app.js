@@ -50,13 +50,11 @@ function setSession(type) {
   }
 }
 
-async function openStream(deviceId) {
+function openStream(deviceId) {
   setSession("auto");
-  const stream = await media.getUserMedia({
+  return media.getUserMedia({
     audio: deviceId ? { ...audio, deviceId: { exact: deviceId } } : audio,
   });
-  setSession("play-and-record");
-  return stream;
 }
 
 function stopStream(stream) {
@@ -171,10 +169,12 @@ function trackMatches(track, device) {
     (deviceId ? deviceId === device.deviceId : !!device.label && track.label === device.label);
 }
 
-async function startInput(device) {
+async function startInput(device, probeStream) {
   const stream = await openStream(device.deviceId);
   try {
+    if (probeStream) stopStream(probeStream);
     if (!activePage) return;
+    setSession("play-and-record");
     const track = stream.getAudioTracks()[0];
     if (!track || track.readyState !== "live" || !trackMatches(track, device)) {
       throw new Error("The browser did not open the selected USB input.");
@@ -227,11 +227,14 @@ async function refreshInputs({ probe = false, retry = false } = {}) {
   }
   if (!activePage || busy) return;
   devices = visible;
-  if (failure?.deviceId && !devices.some(({ deviceId }) => deviceId === failure.deviceId)) failure = undefined;
+  if (failure?.deviceId && devices.length && !devices.some(({ deviceId }) => deviceId === failure.deviceId)) {
+    failure = undefined;
+  }
   if (retry) failure = undefined;
 
-  if (capture && (!devices.some(({ deviceId }) => deviceId === capture.device.deviceId) ||
-                  !trackMatches(capture.track, capture.device))) {
+  // WebKit can temporarily hide the entire list after an AudioSession change.
+  if (capture && (!trackMatches(capture.track, capture.device) ||
+                  (devices.length && !devices.some(({ deviceId }) => deviceId === capture.device.deviceId)))) {
     release();
     status.textContent = "USB input disconnected or rerouted.";
     updateButton();
@@ -239,7 +242,7 @@ async function refreshInputs({ probe = false, retry = false } = {}) {
   let device = chooseDevice();
   showInputs(device);
   if (!wanted || capture) return;
-  if (failure && (!failure.deviceId || failure.deviceId === device?.deviceId)) return;
+  if (failure && (!failure.deviceId || failure.deviceId === device?.deviceId || !devices.length)) return;
   if (!retry && (permission === "prompt" || permission === "denied")) {
     status.textContent = permission === "denied" ? "Allow microphone access in site settings, then tap Start." :
       "Connect the USB microphone, then tap Start.";
@@ -258,22 +261,25 @@ async function refreshInputs({ probe = false, retry = false } = {}) {
   updateButton();
   input.disabled = true;
   status.textContent = "Opening audio input…";
+  let probeStream;
   try {
     if (!device) {
-      // Some browsers hide every device ID until a stream is open.
-      // The permission stream is used for discovery only.
-      const probeStream = await openStream();
-      try {
+      // iOS can hide USB IDs after switching AudioSession. Enumerate with the
+      // discovery stream active and the session still in auto.
+      probeStream = await openStream();
+      if (!activePage) return;
+      permission = "granted";
+      devices = await listInputs();
+      device = chooseDevice();
+      if (!device && navigator.audioSession) {
+        await new Promise((resolve) => setTimeout(resolve, 350));
         if (!activePage) return;
-        permission = "granted";
         devices = await listInputs();
         device = chooseDevice();
-      } finally {
-        stopStream(probeStream);
       }
     }
     if (device && activePage) {
-      await startInput(device);
+      await startInput(device, probeStream);
       permission = "granted";
     } else if (activePage) {
       status.textContent = devices.some(selectable) ? "Select the USB microphone." :
@@ -286,6 +292,7 @@ async function refreshInputs({ probe = false, retry = false } = {}) {
     status.textContent = blocked ? "Microphone access blocked. Allow it in site settings, then tap Start." :
       `${error.message || "Unable to open the USB microphone."} Check the connection or choose an input.`;
   } finally {
+    if (probeStream?.active) stopStream(probeStream);
     if (!capture) {
       await closeContext();
       resetSession();
