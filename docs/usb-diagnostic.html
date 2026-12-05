@@ -8,14 +8,20 @@
   <style>
     :root { color-scheme: dark; font: 16px system-ui, sans-serif; }
     main { max-width: 34rem; margin: auto; padding: 1rem; }
-    button { min-height: 44px; font: inherit; }
+    button, select { min-height: 44px; font: inherit; }
     pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   </style>
 </head>
 <body>
 <main>
   <button id="test">Check ADC Mic by ID</button>
-  <button id="record">Record ADC Mic without Web Audio</button>
+  <label for="request-mode">Recorder request</label>
+  <select id="request-mode">
+    <option value="id">ADC Mic ID only</option>
+    <option value="system">System input (may use iPhone mic)</option>
+    <option value="full">ADC Mic ID with scope settings</option>
+  </select>
+  <button id="record">Record without Web Audio</button>
   <button id="copy" disabled>Copy report</button>
   <p>Use the Pico's 1 kHz test firmware. The recorder may first ask you to find ADC Mic, then wait for a second tap before recording. No audio is saved.</p>
   <pre id="report" aria-live="polite"></pre>
@@ -25,6 +31,7 @@
 
 const button = document.querySelector("#test");
 const recordButton = document.querySelector("#record");
+const requestMode = document.querySelector("#request-mode");
 const copyButton = document.querySelector("#copy");
 const report = document.querySelector("#report");
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -154,8 +161,12 @@ async function runTest(recordOnly) {
   report.textContent = "";
   button.disabled = true;
   recordButton.disabled = true;
+  requestMode.disabled = true;
   copyButton.disabled = true;
   copyButton.textContent = "Copy report";
+  const mode = recordOnly ? requestMode.value : "scope";
+  const systemInput = mode === "system";
+  const managedSession = mode === "scope" || mode === "full";
   let context, probe, stream, recording, discoveryComplete = false;
   try {
     if (!recordOnly) {
@@ -164,19 +175,20 @@ async function runTest(recordOnly) {
       context.resume().catch(() => {});
     }
     write("Browser: " + navigator.userAgent);
-    write("Session before capture: " + session("auto"));
+    if (managedSession) write("Session before capture: " + session("auto"));
+    else write("AudioSession left at the browser default.");
     const audio = {
       sampleRate: { ideal: 48000 }, channelCount: { ideal: 1 },
       autoGainControl: false, echoCancellation: false, noiseSuppression: false,
     };
     let usb;
-    if (recordOnly) {
+    if (recordOnly && !systemInput) {
       const inputs = await listInputs();
       writeInputs(inputs);
       usb = inputs.find(isPico) || discoveredPico;
     }
-    if (!usb) {
-      probe = await navigator.mediaDevices.getUserMedia({ audio });
+    if (!usb && !systemInput) {
+      probe = await navigator.mediaDevices.getUserMedia({ audio: managedSession ? audio : true });
       write("Discovery stream");
       const probeTrack = probe.getAudioTracks()[0];
       usb = (await snapshot(probeTrack)).find(isPico);
@@ -194,15 +206,17 @@ async function runTest(recordOnly) {
         return;
       }
     }
-    if (recordOnly) write("Recording path: exact ID, no discovery stream in this run.");
-    const request = { audio: { ...audio, deviceId: { exact: usb.deviceId } } };
-    writeData(`\nCapture request for ${usb.label}`, request);
+    if (recordOnly && !systemInput) write("Recording path: exact ID, no discovery stream in this run.");
+    const request = systemInput ? { audio: true } : {
+      audio: { ...(managedSession ? audio : {}), deviceId: { exact: usb.deviceId } },
+    };
+    writeData(`\nCapture request for ${systemInput ? "system input" : usb.label}`, request);
     stream = await navigator.mediaDevices.getUserMedia(request);
     for (const track of probe?.getTracks() || []) track.stop();
     const [track] = stream.getAudioTracks();
     if (recordOnly) {
-      await snapshot(track, usb.deviceId);
-      write("MediaRecorder: recording in auto mode without Web Audio…");
+      await snapshot(track, usb?.deviceId);
+      write("MediaRecorder: recording without Web Audio…");
       recording = await recordSample(stream);
     } else {
       const source = context.createMediaStreamSource(stream);
@@ -222,7 +236,7 @@ async function runTest(recordOnly) {
     }
   } catch (error) {
     write(`${error.name}: ${error.message}${error.constraint ? ` (${error.constraint})` : ""}`);
-    if (recordOnly && ["NotFoundError", "OverconstrainedError"].includes(error.name)) {
+    if (recordOnly && !systemInput && ["NotFoundError", "OverconstrainedError"].includes(error.name)) {
       discoveredPico = undefined;
       write("The selected ID is no longer available. Tap the recorder again to rediscover ADC Mic.");
     }
@@ -233,7 +247,7 @@ async function runTest(recordOnly) {
       }
     }
     await context?.close().catch(() => {});
-    if (probe || stream) {
+    if (managedSession && (probe || stream)) {
       session("playback");
       session("auto");
     }
@@ -264,6 +278,7 @@ async function runTest(recordOnly) {
     } finally {
       button.disabled = false;
       recordButton.disabled = false;
+      requestMode.disabled = false;
       copyButton.disabled = false;
     }
   }
