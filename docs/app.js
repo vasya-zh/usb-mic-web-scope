@@ -61,8 +61,19 @@ async function openStream(deviceId) {
 
 function stopStream(stream) {
   for (const track of stream.getTracks()) track.stop();
+}
+
+function resetSession() {
   setSession("playback");
   setSession("auto");
+}
+
+async function closeContext() {
+  const idle = context;
+  context = undefined;
+  if (!idle) return;
+  idle.removeEventListener("statechange", showCaptureState);
+  await idle.close().catch(() => {});
 }
 
 function clearMeasurements() {
@@ -81,6 +92,7 @@ function release(freeze = false) {
   old.analyser.disconnect();
   old.silent.disconnect();
   stopStream(old.stream);
+  resetSession();
   if (!freeze) clearMeasurements();
 }
 
@@ -274,6 +286,10 @@ async function refreshInputs({ probe = false, retry = false } = {}) {
     status.textContent = blocked ? "Microphone access blocked. Allow it in site settings, then tap Start." :
       `${error.message || "Unable to open the USB microphone."} Check the connection or choose an input.`;
   } finally {
+    if (!capture) {
+      await closeContext();
+      resetSession();
+    }
     busy = false;
     input.disabled = false;
     showInputs(device);
@@ -505,7 +521,9 @@ async function init() {
   window.addEventListener("pagehide", () => {
     activePage = false;
     release();
-    context?.suspend().catch(() => {});
+    closeContext().then(() => {
+      if (!context) resetSession();
+    });
   });
   window.addEventListener("pageshow", () => {
     activePage = true;
