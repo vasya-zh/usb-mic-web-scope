@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>USB Mic Scope</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <button id="run" type="button" disabled>Start</button>
+      <select id="device" aria-label="Audio input" hidden></select>
+      <p id="status" role="status">Checking audio inputs…</p>
+    </header>
+
+    <section class="plot" aria-label="Oscilloscope">
+      <canvas id="scope" role="img" aria-label="Live waveform of normalized microphone amplitude"></canvas>
+      <span id="trigger-state">—</span>
+    </section>
+
+    <dl class="metrics" aria-label="Signal measurements">
+      <div><dt>Waveform rate</dt><dd id="rate">—</dd></div>
+      <div><dt>Peak-to-peak</dt><dd id="peak">—</dd></div>
+      <div><dt>RMS</dt><dd id="rms">—</dd></div>
+      <div><dt>Frequency</dt><dd id="frequency">—</dd></div>
+    </dl>
+
+    <section class="controls" aria-label="Scope controls">
+      <label for="time">Timebase
+        <select id="time">
+          <option value="1">1 ms/div</option>
+          <option value="2">2 ms/div</option>
+          <option value="5" selected>5 ms/div</option>
+          <option value="10">10 ms/div</option>
+          <option value="20">20 ms/div</option>
+        </select>
+      </label>
+      <label for="scale">Vertical scale
+        <select id="scale">
+          <option value="0.002">0.002 FS/div</option>
+          <option value="0.005">0.005 FS/div</option>
+          <option value="0.01">0.01 FS/div</option>
+          <option value="0.02">0.02 FS/div</option>
+          <option value="0.05">0.05 FS/div</option>
+          <option value="0.1">0.1 FS/div</option>
+          <option value="0.25" selected>0.25 FS/div</option>
+          <option value="0.5">0.5 FS/div</option>
+        </select>
+      </label>
+      <label class="trigger" for="level">
+        <span>Rising trigger <output id="level-value" for="level">0.000 FS</output></span>
+        <input id="level" type="range" min="-1" max="1" step="0.001" value="0">
+      </label>
+      <button id="auto" type="button" aria-pressed="false">Auto-scale</button>
+    </section>
+  </main>
+</body>
+</html>

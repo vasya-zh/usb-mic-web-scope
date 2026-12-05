@@ -1,0 +1,518 @@
+"use strict";
+
+const byId = (id) => document.getElementById(id);
+const canvas = byId("scope");
+const pen = canvas.getContext("2d");
+const run = byId("run");
+const input = byId("device");
+const status = byId("status");
+const time = byId("time");
+const scale = byId("scale");
+const level = byId("level");
+const auto = byId("auto");
+const triggerState = byId("trigger-state");
+const media = navigator.mediaDevices;
+const AudioContext = window.AudioContext || window.webkitAudioContext;
+const audio = {
+  sampleRate: { ideal: 48000 },
+  channelCount: { ideal: 1 },
+  autoGainControl: false,
+  noiseSuppression: false,
+  echoCancellation: false,
+};
+
+const builtIn = /built[ -]?in|\binternal\b|^(?:apple )?(?:iphone|ipad|macbook)\b/i;
+const pico = /rp2040|\badc mic\b|\bacc-mike\b/i;
+const isUSB = (label) => pico.test(label) || /\busb\b/i.test(label);
+const isInternal = (label) => builtIn.test(label) && !pico.test(label);
+const selectable = (device) => !isInternal(device.label);
+let devices = [];
+let deviceList = "";
+let manual;
+let permission = "unknown";
+let wanted = true;
+let busy = false;
+let activePage = true;
+let failure;
+let capture;
+let context;
+let samples;
+let sampleRate;
+let autoScale = false;
+let lastMeasurement = -Infinity;
+let frame = 0;
+
+function setSession(type) {
+  try {
+    if (navigator.audioSession) navigator.audioSession.type = type;
+  } catch {
+    // AudioSession is optional and its types vary between browsers.
+  }
+}
+
+async function openStream(deviceId) {
+  setSession("auto");
+  const stream = await media.getUserMedia({
+    audio: deviceId ? { ...audio, deviceId: { exact: deviceId } } : audio,
+  });
+  setSession("play-and-record");
+  return stream;
+}
+
+function stopStream(stream) {
+  for (const track of stream.getTracks()) track.stop();
+  setSession("playback");
+  setSession("auto");
+}
+
+function clearMeasurements() {
+  samples = undefined;
+  sampleRate = undefined;
+  lastMeasurement = -Infinity;
+  for (const id of ["rate", "peak", "rms", "frequency"]) byId(id).textContent = "—";
+  drawSoon();
+}
+
+function release(freeze = false) {
+  if (!capture) return;
+  const old = capture;
+  capture = undefined;
+  old.source.disconnect();
+  old.analyser.disconnect();
+  old.silent.disconnect();
+  stopStream(old.stream);
+  if (!freeze) clearMeasurements();
+}
+
+function updateButton() {
+  run.disabled = busy || !media?.getUserMedia || !AudioContext;
+  run.textContent = capture && context?.state === "running" ? "Stop" : samples && !wanted ? "Run" : "Start";
+}
+
+function prepareContext() {
+  if (!context) {
+    context = new AudioContext();
+    context.addEventListener("statechange", showCaptureState);
+  }
+  // Call resume in the Start handler before awaiting permission or enumeration.
+  if (context.state !== "running") context.resume().catch(() => {});
+}
+
+function showCaptureState() {
+  updateButton();
+  if (!capture) return;
+  if (capture.track.muted) {
+    status.textContent = "USB input interrupted. Check the connection.";
+  } else if (context.state !== "running") {
+    status.textContent = "Audio paused. Tap Start to resume.";
+  } else {
+    status.textContent = capture.description;
+    drawSoon();
+    return;
+  }
+  clearMeasurements();
+}
+
+async function listInputs() {
+  const all = await media.enumerateDevices();
+  return all.filter(({ kind, deviceId }) =>
+    kind === "audioinput" && deviceId && deviceId !== "default" && deviceId !== "communications");
+}
+
+function chooseDevice() {
+  const choices = devices.filter(selectable);
+  if (!manual) {
+    return choices.find(({ label }) => pico.test(label)) || choices.find(({ label }) => isUSB(label));
+  }
+  const matchingLabel = choices.filter(({ label }) => label && label === manual.label);
+  return choices.find(({ deviceId }) => deviceId === manual.deviceId) ||
+    (matchingLabel.length === 1 ? matchingLabel[0] : undefined);
+}
+
+function showInputs(device) {
+  const choices = devices.filter(selectable);
+  const key = JSON.stringify(choices.map(({ deviceId, label }) => [deviceId, label]));
+  if (key !== deviceList) {
+    deviceList = key;
+    const options = choices.map(({ deviceId, label }, index) =>
+      new Option(label || `Input ${index + 1}`, deviceId));
+    input.replaceChildren(new Option("Select USB input", ""), ...options);
+  }
+  input.value = (capture?.device || device)?.deviceId || "";
+  input.hidden = choices.length === 0 || (choices.length === 1 && !!device && !manual && !failure);
+}
+
+function captureDescription(device, settings) {
+  const processing = [
+    ["AGC", settings.autoGainControl],
+    ["NS", settings.noiseSuppression],
+    ["AEC", settings.echoCancellation],
+  ].map(([label, value]) => `${label} ${value === undefined ? "?" : value ? "on" : "off"}`);
+  const rate = settings.sampleRate ? `${settings.sampleRate / 1000} kHz` : "rate unknown";
+  const channels = settings.channelCount ? `${settings.channelCount} ch` : "channels unknown";
+  return `${device.label || "Selected input"} · Capture ${rate}, ${channels} · ${processing.join(" · ")}`;
+}
+
+function trackMatches(track, device) {
+  const { deviceId } = track.getSettings();
+  return !isInternal(track.label) &&
+    (deviceId ? deviceId === device.deviceId : !!device.label && track.label === device.label);
+}
+
+async function startInput(device) {
+  const stream = await openStream(device.deviceId);
+  try {
+    if (!activePage) return;
+    const track = stream.getAudioTracks()[0];
+    if (!track || track.readyState !== "live" || !trackMatches(track, device)) {
+      throw new Error("The browser did not open the selected USB input.");
+    }
+
+    prepareContext();
+    const source = context.createMediaStreamSource(stream);
+    const analyser = context.createAnalyser();
+    // Keep at least one full 200 ms sweep plus a trigger search interval.
+    analyser.fftSize = Math.min(32768, 2 ** Math.ceil(Math.log2(context.sampleRate * 0.3)));
+    for (const option of time.options) {
+      option.disabled = Number(option.value) * context.sampleRate / 100 > analyser.fftSize - 2;
+    }
+    if (time.selectedOptions[0].disabled) {
+      time.value = Array.from(time.options).filter((option) => !option.disabled).at(-1).value;
+    }
+    analyser.channelCount = 1;
+    analyser.channelCountMode = "explicit";
+    const silent = context.createGain();
+    silent.gain.value = 0;
+    source.connect(analyser).connect(silent).connect(context.destination);
+    clearMeasurements();
+    capture = {
+      device, stream, track, source, analyser, silent,
+      buffer: new Float32Array(analyser.fftSize),
+      description: captureDescription(device, track.getSettings()),
+    };
+    track.addEventListener("ended", () => {
+      if (capture?.track === track) {
+        release();
+        status.textContent = "USB input disconnected.";
+        updateButton();
+        refreshInputs();
+      }
+    });
+    for (const event of ["mute", "unmute"]) track.addEventListener(event, showCaptureState);
+  } finally {
+    if (capture?.stream !== stream) stopStream(stream);
+  }
+}
+
+async function refreshInputs({ probe = false, retry = false } = {}) {
+  if (!activePage || document.hidden || busy) return;
+  let visible;
+  try {
+    visible = await listInputs();
+  } catch {
+    if (!capture) status.textContent = "Unable to list audio inputs.";
+    return;
+  }
+  if (!activePage || busy) return;
+  devices = visible;
+  if (failure?.deviceId && !devices.some(({ deviceId }) => deviceId === failure.deviceId)) failure = undefined;
+  if (retry) failure = undefined;
+
+  if (capture && (!devices.some(({ deviceId }) => deviceId === capture.device.deviceId) ||
+                  !trackMatches(capture.track, capture.device))) {
+    release();
+    status.textContent = "USB input disconnected or rerouted.";
+    updateButton();
+  }
+  let device = chooseDevice();
+  showInputs(device);
+  if (!wanted || capture) return;
+  if (failure && (!failure.deviceId || failure.deviceId === device?.deviceId)) return;
+  if (!retry && (permission === "prompt" || permission === "denied")) {
+    status.textContent = permission === "denied" ? "Allow microphone access in site settings, then tap Start." :
+      "Connect the USB microphone, then tap Start.";
+    return;
+  }
+  const canChoose = devices.some((entry) => selectable(entry) && entry.label);
+  if (!device && (!probe || manual || canChoose)) {
+    status.textContent = manual ? "Reconnect the selected input or choose another USB input." :
+      devices.some(selectable) ? "Select the USB microphone." :
+      permission === "unknown" || permission === "prompt" ? "Connect the USB microphone, then tap Start." :
+      "Connect a USB microphone. The browser has exposed no USB input.";
+    return;
+  }
+
+  busy = true;
+  updateButton();
+  input.disabled = true;
+  status.textContent = "Opening audio input…";
+  try {
+    if (!device) {
+      // Some browsers hide every device ID until a stream is open.
+      // The permission stream is used for discovery only.
+      const probeStream = await openStream();
+      try {
+        if (!activePage) return;
+        permission = "granted";
+        devices = await listInputs();
+        device = chooseDevice();
+      } finally {
+        stopStream(probeStream);
+      }
+    }
+    if (device && activePage) {
+      await startInput(device);
+      permission = "granted";
+    } else if (activePage) {
+      status.textContent = devices.some(selectable) ? "Select the USB microphone." :
+        "Connect a USB microphone. The browser has exposed no USB input.";
+    }
+  } catch (error) {
+    if (!activePage) return;
+    const blocked = error.name === "NotAllowedError" || error.name === "SecurityError";
+    failure = { deviceId: blocked ? undefined : device?.deviceId };
+    status.textContent = blocked ? "Microphone access blocked. Allow it in site settings, then tap Start." :
+      `${error.message || "Unable to open the USB microphone."} Check the connection or choose an input.`;
+  } finally {
+    busy = false;
+    input.disabled = false;
+    showInputs(device);
+    showCaptureState();
+  }
+}
+
+function measure(data, rate) {
+  let min = Infinity;
+  let max = -Infinity;
+  let sum = 0;
+  for (const value of data) {
+    min = Math.min(min, value);
+    max = Math.max(max, value);
+    sum += value * value;
+  }
+  const peak = max - min;
+  const center = (max + min) / 2;
+  const hysteresis = peak * 0.15;
+  let armed = false;
+  let first;
+  let last;
+  let periods = 0;
+  let shortest = Infinity;
+  let longest = 0;
+  if (peak >= 0.002) {
+    for (let i = 1; i < data.length; i++) {
+      if (data[i] < center - hysteresis) armed = true;
+      if (!armed || data[i - 1] >= center || data[i] < center) continue;
+      armed = false;
+      const crossing = i - 1 + (center - data[i - 1]) / (data[i] - data[i - 1]);
+      if (last !== undefined) {
+        const period = crossing - last;
+        shortest = Math.min(shortest, period);
+        longest = Math.max(longest, period);
+        periods++;
+      } else {
+        first = crossing;
+      }
+      last = crossing;
+    }
+  }
+  const frequency = periods >= 2 && longest <= shortest * 1.3 ? rate * periods / (last - first) : 0;
+  byId("rate").textContent = `${rate / 1000} kHz`;
+  byId("peak").textContent = `${peak.toFixed(3)} FS`;
+  byId("rms").textContent = `${Math.sqrt(sum / data.length).toFixed(3)} FS`;
+  byId("frequency").textContent = frequency ? `${frequency.toFixed(frequency < 100 ? 1 : 0)} Hz` : "—";
+  if (autoScale) {
+    const target = Math.max(Math.abs(min), Math.abs(max)) / 3.2;
+    const option = Array.from(scale.options).find(({ value }) => Number(value) >= target);
+    scale.value = (option || scale.options[scale.length - 1]).value;
+  }
+}
+
+function drawSoon() {
+  if (!frame) frame = requestAnimationFrame(render);
+}
+
+function render(now) {
+  frame = 0;
+  if (capture && context.state === "running" && !capture.track.muted && activePage && !document.hidden) {
+    capture.analyser.getFloatTimeDomainData(capture.buffer);
+    samples = capture.buffer;
+    sampleRate = context.sampleRate;
+    if (now - lastMeasurement >= 170) {
+      lastMeasurement = now;
+      measure(samples, sampleRate);
+    }
+    drawSoon();
+  }
+
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  if (!width || !height) return;
+  const dpr = window.devicePixelRatio || 1;
+  if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+  }
+  pen.setTransform(dpr, 0, 0, dpr, 0, 0);
+  pen.clearRect(0, 0, width, height);
+  pen.lineWidth = 1;
+  pen.strokeStyle = "#233237";
+  pen.beginPath();
+  for (let i = 1; i < 10; i++) {
+    pen.moveTo(i * width / 10, 0);
+    pen.lineTo(i * width / 10, height);
+  }
+  for (let i = 1; i < 8; i++) {
+    pen.moveTo(0, i * height / 8);
+    pen.lineTo(width, i * height / 8);
+  }
+  pen.stroke();
+  pen.strokeStyle = "#536266";
+  pen.beginPath();
+  pen.moveTo(0, height / 2);
+  pen.lineTo(width, height / 2);
+  pen.stroke();
+
+  const y = (value) => height * (0.5 - value / (8 * Number(scale.value)));
+  const threshold = Number(level.value);
+  const triggerY = y(threshold);
+  pen.strokeStyle = "#f0bf75";
+  pen.setLineDash([5, 5]);
+  pen.beginPath();
+  pen.moveTo(0, triggerY);
+  pen.lineTo(width, triggerY);
+  pen.stroke();
+  pen.setLineDash([]);
+
+  if (!samples) {
+    if (triggerState.textContent !== "—") triggerState.textContent = "—";
+    return;
+  }
+  const span = Math.min(samples.length - 2, sampleRate * Number(time.value) / 100);
+  const pre = span * 0.2;
+  let start = samples.length - 1 - span;
+  let triggered = false;
+  for (let i = Math.floor(start + pre); i - 1 >= pre; i--) {
+    if (samples[i - 1] < threshold && samples[i] >= threshold) {
+      start = i - 1 + (threshold - samples[i - 1]) / (samples[i] - samples[i - 1]) - pre;
+      triggered = true;
+      break;
+    }
+  }
+  if (triggered) {
+    pen.fillStyle = "#f0bf75";
+    pen.beginPath();
+    pen.moveTo(width * 0.2 - 4, 0);
+    pen.lineTo(width * 0.2 + 4, 0);
+    pen.lineTo(width * 0.2, 6);
+    pen.fill();
+  }
+  const label = triggered ? "Triggered" : "Free run";
+  if (triggerState.textContent !== label) triggerState.textContent = label;
+
+  const read = (index) => {
+    const i = Math.floor(index);
+    return samples[i] + (samples[Math.min(i + 1, samples.length - 1)] - samples[i]) * (index - i);
+  };
+  pen.strokeStyle = "#62e5bc";
+  pen.lineWidth = 1.5;
+  pen.beginPath();
+  pen.moveTo(0, y(read(start)));
+  for (let x = 1; x <= width; x++) {
+    const end = start + x * span / width;
+    if (span > width) {
+      // Show both extrema when a pixel covers several PCM samples.
+      let lowIndex = Math.ceil(start + (x - 1) * span / width);
+      let highIndex = lowIndex;
+      for (let i = lowIndex + 1; i <= end; i++) {
+        if (samples[i] < samples[lowIndex]) lowIndex = i;
+        if (samples[i] > samples[highIndex]) highIndex = i;
+      }
+      pen.lineTo(x, y(samples[Math.min(lowIndex, highIndex)]));
+      pen.lineTo(x, y(samples[Math.max(lowIndex, highIndex)]));
+    }
+    pen.lineTo(x, y(read(end)));
+  }
+  pen.stroke();
+}
+
+run.addEventListener("click", () => {
+  if (capture && context.state === "running") {
+    wanted = false;
+    release(true);
+    context.suspend().catch(() => {});
+    status.textContent = "Stopped";
+    updateButton();
+    return;
+  }
+  wanted = true;
+  prepareContext();
+  refreshInputs({ probe: true, retry: true });
+});
+
+input.addEventListener("change", () => {
+  manual = devices.find(({ deviceId }) => deviceId === input.value);
+  release();
+  wanted = true;
+  prepareContext();
+  refreshInputs({ probe: true, retry: true });
+});
+
+time.addEventListener("change", drawSoon);
+scale.addEventListener("change", () => {
+  autoScale = false;
+  auto.setAttribute("aria-pressed", "false");
+  drawSoon();
+});
+level.addEventListener("input", () => {
+  byId("level-value").textContent = `${Number(level.value).toFixed(3)} FS`;
+  drawSoon();
+});
+auto.addEventListener("click", () => {
+  autoScale = !autoScale;
+  auto.setAttribute("aria-pressed", String(autoScale));
+  if (autoScale && samples) measure(samples, sampleRate);
+  drawSoon();
+});
+new ResizeObserver(drawSoon).observe(canvas);
+
+async function init() {
+  if (!media?.getUserMedia || !AudioContext) {
+    status.textContent = "Microphone capture requires HTTPS and Web Audio.";
+    return;
+  }
+  try {
+    const microphone = await navigator.permissions.query({ name: "microphone" });
+    permission = microphone.state;
+    microphone.addEventListener("change", () => {
+      permission = microphone.state;
+      refreshInputs({ probe: permission === "granted", retry: true });
+    });
+  } catch {
+    // The device list and Start button also work without the Permissions API.
+  }
+  updateButton();
+  media.addEventListener("devicechange", () => refreshInputs());
+  // Some iOS builds omit devicechange events.
+  setInterval(() => refreshInputs(), 1800);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      if (capture) prepareContext();
+      refreshInputs();
+      drawSoon();
+    }
+  });
+  window.addEventListener("pagehide", () => {
+    activePage = false;
+    release();
+    context?.suspend().catch(() => {});
+  });
+  window.addEventListener("pageshow", () => {
+    activePage = true;
+    refreshInputs();
+  });
+  refreshInputs({ probe: permission === "granted" });
+}
+
+drawSoon();
+init();
