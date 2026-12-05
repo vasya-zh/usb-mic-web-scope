@@ -17,7 +17,7 @@
   <button id="test">Check ADC Mic by ID</button>
   <button id="record">Record ADC Mic without Web Audio</button>
   <button id="copy" disabled>Copy report</button>
-  <p>Use the Pico's 1 kHz test firmware. A matching device ID is only a browser report. The test checks the captured samples for the tone. No audio is saved.</p>
+  <p>Use the Pico's 1 kHz test firmware. The recorder may first ask you to find ADC Mic, then wait for a second tap before recording. No audio is saved.</p>
   <pre id="report" aria-live="polite"></pre>
 </main>
 <script>
@@ -30,6 +30,7 @@ const report = document.querySelector("#report");
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const write = (line) => { report.textContent += line + "\n"; };
 const writeData = (label, data) => write(`${label}:\n${JSON.stringify(data, null, 2)}`);
+let discoveredPico;
 
 function session(type) {
   try {
@@ -43,11 +44,19 @@ function session(type) {
   }
 }
 
+async function listInputs() {
+  return (await navigator.mediaDevices.enumerateDevices())
+    .filter((device) => device.kind === "audioinput");
+}
+
+function writeInputs(inputs) {
+  writeData("Browser input list", inputs.map(({ label, deviceId, groupId }) => ({ label, deviceId, groupId })));
+}
+
 async function snapshot(track, requestedId) {
   const settings = track.getSettings();
   const { deviceId } = settings;
-  const inputs = (await navigator.mediaDevices.enumerateDevices())
-    .filter((device) => device.kind === "audioinput");
+  const inputs = await listInputs();
   const matching = deviceId ? inputs.find((device) => device.deviceId === deviceId) : undefined;
   writeData("Returned track", {
     label: track.label,
@@ -67,7 +76,7 @@ async function snapshot(track, requestedId) {
       write(`Browser labels disagree. The list calls this ID "${listedLabel}".`);
     }
   }
-  writeData("Browser input list", inputs.map(({ label, deviceId, groupId }) => ({ label, deviceId, groupId })));
+  writeInputs(inputs);
   return inputs;
 }
 
@@ -147,7 +156,7 @@ async function runTest(recordOnly) {
   recordButton.disabled = true;
   copyButton.disabled = true;
   copyButton.textContent = "Copy report";
-  let context, probe, stream, recording;
+  let context, probe, stream, recording, discoveryComplete = false;
   try {
     if (!recordOnly) {
       const AudioContext = window.AudioContext || window.webkitAudioContext;
@@ -160,22 +169,36 @@ async function runTest(recordOnly) {
       sampleRate: { ideal: 48000 }, channelCount: { ideal: 1 },
       autoGainControl: false, echoCancellation: false, noiseSuppression: false,
     };
-    probe = await navigator.mediaDevices.getUserMedia({ audio });
-    write("Discovery stream");
-    const probeTrack = probe.getAudioTracks()[0];
-    let usb = (await snapshot(probeTrack)).find(isPico);
+    let usb;
+    if (recordOnly) {
+      const inputs = await listInputs();
+      writeInputs(inputs);
+      usb = inputs.find(isPico) || discoveredPico;
+    }
     if (!usb) {
-      await pause(350);
+      probe = await navigator.mediaDevices.getUserMedia({ audio });
+      write("Discovery stream");
+      const probeTrack = probe.getAudioTracks()[0];
       usb = (await snapshot(probeTrack)).find(isPico);
+      if (!usb) {
+        await pause(350);
+        usb = (await snapshot(probeTrack)).find(isPico);
+      }
+      if (!usb) {
+        write("ADC Mic has no selectable ID.");
+        return;
+      }
+      if (recordOnly) {
+        discoveredPico = usb;
+        discoveryComplete = true;
+        return;
+      }
     }
-    if (!usb) {
-      write("ADC Mic has no selectable ID.");
-      return;
-    }
+    if (recordOnly) write("Recording path: exact ID, no discovery stream in this run.");
     const request = { audio: { ...audio, deviceId: { exact: usb.deviceId } } };
     writeData(`\nCapture request for ${usb.label}`, request);
     stream = await navigator.mediaDevices.getUserMedia(request);
-    for (const track of probe.getTracks()) track.stop();
+    for (const track of probe?.getTracks() || []) track.stop();
     const [track] = stream.getAudioTracks();
     if (recordOnly) {
       await snapshot(track, usb.deviceId);
@@ -199,6 +222,10 @@ async function runTest(recordOnly) {
     }
   } catch (error) {
     write(`${error.name}: ${error.message}${error.constraint ? ` (${error.constraint})` : ""}`);
+    if (recordOnly && ["NotFoundError", "OverconstrainedError"].includes(error.name)) {
+      discoveredPico = undefined;
+      write("The selected ID is no longer available. Tap the recorder again to rediscover ADC Mic.");
+    }
   } finally {
     for (const opened of [probe, stream]) {
       if (opened?.active) {
@@ -211,6 +238,7 @@ async function runTest(recordOnly) {
       session("auto");
     }
     write("Capture stopped. " + (stream ? `Selected track: ${stream.getAudioTracks()[0]?.readyState}.` : ""));
+    if (discoveryComplete) write("ADC Mic ID discovered. Tap the recorder again to open only ADC Mic.");
     try {
       if (recording) {
         write(`MediaRecorder output: ${recording.size} bytes (${recording.type || "type unknown"})`);
