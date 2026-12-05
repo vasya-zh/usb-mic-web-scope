@@ -16,7 +16,7 @@
 <main>
   <button id="test">Check ADC Mic by ID</button>
   <button id="record">Record ADC Mic without Web Audio</button>
-  <p>Both tests briefly open the system input to find ADC Mic, then look for the 1 kHz tone on the selected input. No audio is saved.</p>
+  <p>Use the Pico's 1 kHz test firmware. A matching device ID is only a browser report. The test checks the captured samples for the tone. No audio is saved.</p>
   <pre id="report" aria-live="polite"></pre>
 </main>
 <script>
@@ -45,12 +45,19 @@ async function snapshot(track, requestedId) {
   const inputs = (await navigator.mediaDevices.enumerateDevices())
     .filter((device) => device.kind === "audioinput");
   const matching = deviceId ? inputs.findIndex((device) => device.deviceId === deviceId) : -1;
-  write(`Track: ${track.label || "(no label)"}, ${sampleRate ?? "?"} Hz, ${channelCount ?? "?"} ch`);
-  if (requestedId) write(`Track ID matches request: ${deviceId ? (deviceId === requestedId ? "yes" : "no") : "unknown"}`);
-  write("Inputs: " + (inputs.map(({ label, deviceId }, index) => {
+  write(`Browser track label: ${track.label || "(no label)"}, ${sampleRate ?? "?"} Hz, ${channelCount ?? "?"} ch`);
+  if (requestedId) {
+    const idMatches = deviceId ? (deviceId === requestedId ? "yes" : "no") : "unknown";
+    write(`Browser-reported ID matches request: ${idMatches}`);
+    const listedLabel = inputs[matching]?.label;
+    if (listedLabel && track.label && listedLabel !== track.label) {
+      write(`Browser labels disagree. The list calls this ID "${listedLabel}".`);
+    }
+  }
+  write("Browser input list: " + (inputs.map(({ label, deviceId }, index) => {
     const id = !deviceId || deviceId === "default" || deviceId === "communications" ?
       deviceId || "no ID" : "selectable ID";
-    return `${label || "(no label)"} [${id}${index === matching ? ", matches track" : ""}]`;
+    return `${label || "(no label)"} [${id}${index === matching ? ", matches reported track ID" : ""}]`;
   }).join(" · ") || "(none)"));
   return inputs;
 }
@@ -77,8 +84,14 @@ function measureFrame(data, sampleRate) {
 function reportTone(frames) {
   const toneFrames = frames.filter(({ tone }) => tone).length;
   const peak = Math.max(...frames.map((frame) => frame.peak));
-  write(`1 kHz tone: ${toneFrames >= 3 ? "DETECTED" : "not detected"} (${toneFrames}/${frames.length} frames)`);
-  write(`Peak: ${peak.toFixed(4)} FS\n`);
+  const detected = toneFrames >= 3;
+  write(`1 kHz tone: ${detected ? "DETECTED" : "not detected"} (${toneFrames}/${frames.length} frames)`);
+  write(`Peak: ${peak.toFixed(4)} FS`);
+  return detected;
+}
+
+function reportResult(detected) {
+  write(`Pico signal: ${detected ? "1 kHz test tone present" : "unverified, no 1 kHz test tone found"}\n`);
 }
 
 async function measure(analyser, context) {
@@ -93,7 +106,7 @@ async function measure(analyser, context) {
     analyser.getFloatTimeDomainData(data);
     frames.push(measureFrame(data, context.sampleRate));
   }
-  reportTone(frames);
+  reportResult(reportTone(frames));
 }
 
 async function recordSample(stream) {
@@ -192,6 +205,7 @@ async function runTest(recordOnly) {
         const decoder = new OfflineAudioContext(1, 1, 48000);
         const decoded = await decoder.decodeAudioData(await recording.arrayBuffer());
         write(`Decoded: ${decoded.duration.toFixed(2)} s, ${decoded.numberOfChannels} ch`);
+        let detected = false;
         for (let channel = 0; channel < decoded.numberOfChannels; channel++) {
           const samples = decoded.getChannelData(channel);
           const frames = [];
@@ -199,9 +213,10 @@ async function runTest(recordOnly) {
             frames.push(measureFrame(samples.subarray(i, i + 4096), decoded.sampleRate));
           }
           write(`Channel ${channel + 1}`);
-          if (frames.length >= 3) reportTone(frames);
+          if (frames.length >= 3) detected = reportTone(frames) || detected;
           else write("Too few samples for tone detection.");
         }
+        reportResult(detected);
       }
     } catch (error) {
       write(`Recording decode failed: ${error.message}`);
