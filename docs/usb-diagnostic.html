@@ -15,13 +15,15 @@
 <body>
 <main>
   <button id="test">Check ADC Mic by ID</button>
-  <p>This test briefly opens the system input to find ADC Mic, then checks the 1 kHz tone on the selected input. No audio is saved.</p>
+  <button id="record">Record ADC Mic without Web Audio</button>
+  <p>Both tests briefly open the system input to find ADC Mic, then look for the 1 kHz tone on the selected input. No audio is saved.</p>
   <pre id="report" aria-live="polite"></pre>
 </main>
 <script>
 "use strict";
 
 const button = document.querySelector("#test");
+const recordButton = document.querySelector("#record");
 const report = document.querySelector("#report");
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const write = (line) => { report.textContent += line + "\n"; };
@@ -57,11 +59,31 @@ const isPico = ({ label, deviceId }) =>
   /\badc mic\b|\brp2040\b|\bacc-mike\b/i.test(label) &&
   deviceId && deviceId !== "default" && deviceId !== "communications";
 
+function measureFrame(data, sampleRate) {
+  const step = 2 * Math.PI * 1000 / sampleRate;
+  let real = 0, imaginary = 0, power = 0;
+  let peak = 0;
+  for (let i = 0; i < data.length; i++) {
+    const sample = data[i];
+    peak = Math.max(peak, Math.abs(sample));
+    power += sample * sample;
+    real += sample * Math.cos(i * step);
+    imaginary += sample * Math.sin(i * step);
+  }
+  const tone = power > data.length * 0.000001 && 2 * (real ** 2 + imaginary ** 2) > 0.7 * data.length * power;
+  return { tone, peak };
+}
+
+function reportTone(frames) {
+  const toneFrames = frames.filter(({ tone }) => tone).length;
+  const peak = Math.max(...frames.map((frame) => frame.peak));
+  write(`1 kHz tone: ${toneFrames >= 3 ? "DETECTED" : "not detected"} (${toneFrames}/${frames.length} frames)`);
+  write(`Peak: ${peak.toFixed(4)} FS\n`);
+}
+
 async function measure(analyser, context) {
   const data = new Float32Array(analyser.fftSize);
-  const step = 2 * Math.PI * 1000 / context.sampleRate;
-  let toneFrames = 0;
-  let peak = 0;
+  const frames = [];
   for (let frame = 0; frame < 5; frame++) {
     await pause(260);
     if (context.state !== "running") {
@@ -69,30 +91,45 @@ async function measure(analyser, context) {
       return;
     }
     analyser.getFloatTimeDomainData(data);
-    let real = 0, imaginary = 0, power = 0;
-    for (let i = 0; i < data.length; i++) {
-      const sample = data[i];
-      peak = Math.max(peak, Math.abs(sample));
-      power += sample * sample;
-      real += sample * Math.cos(i * step);
-      imaginary += sample * Math.sin(i * step);
-    }
-    if (power > data.length * 0.000001 && 2 * (real ** 2 + imaginary ** 2) > 0.7 * data.length * power) {
-      toneFrames++;
-    }
+    frames.push(measureFrame(data, context.sampleRate));
   }
-  write(`1 kHz tone: ${toneFrames >= 3 ? "DETECTED" : "not detected"} (${toneFrames}/5 frames)`);
-  write(`Peak: ${peak.toFixed(4)} FS\n`);
+  reportTone(frames);
 }
 
-button.addEventListener("click", async () => {
+async function recordSample(stream) {
+  const recorder = new MediaRecorder(stream);
+  const chunks = [];
+  let stopTimer, timeout;
+  try {
+    return await new Promise((resolve, reject) => {
+      recorder.addEventListener("dataavailable", (event) => {
+        if (event.data.size) chunks.push(event.data);
+      });
+      recorder.addEventListener("error", (event) => reject(event.error), { once: true });
+      recorder.addEventListener("stop", () => resolve(new Blob(chunks, { type: recorder.mimeType })), { once: true });
+      recorder.start();
+      stopTimer = setTimeout(() => {
+        if (recorder.state === "recording") recorder.stop();
+      }, 2000);
+      timeout = setTimeout(() => reject(new Error("MediaRecorder did not finish.")), 5000);
+    });
+  } finally {
+    clearTimeout(stopTimer);
+    clearTimeout(timeout);
+  }
+}
+
+async function runTest(recordOnly) {
   report.textContent = "";
   button.disabled = true;
-  let context, probe, stream;
+  recordButton.disabled = true;
+  let context, probe, stream, recording;
   try {
-    const AudioContext = window.AudioContext || window.webkitAudioContext;
-    context = new AudioContext();
-    context.resume().catch(() => {});
+    if (!recordOnly) {
+      const AudioContext = window.AudioContext || window.webkitAudioContext;
+      context = new AudioContext();
+      context.resume().catch(() => {});
+    }
     write("Session before capture: " + session("auto"));
     const audio = {
       sampleRate: { ideal: 48000 }, channelCount: { ideal: 1 },
@@ -114,20 +151,26 @@ button.addEventListener("click", async () => {
     stream = await navigator.mediaDevices.getUserMedia({ audio: { ...audio, deviceId: { exact: usb.deviceId } } });
     for (const track of probe.getTracks()) track.stop();
     const [track] = stream.getAudioTracks();
-    const source = context.createMediaStreamSource(stream);
-    const analyser = context.createAnalyser();
-    analyser.fftSize = 4096;
-    const silent = context.createGain();
-    silent.gain.value = 0;
-    source.connect(analyser).connect(silent).connect(context.destination);
-    write(`Web Audio: ${context.state}, ${context.sampleRate} Hz\n`);
-    write("Before switching AudioSession");
-    await snapshot(track, usb.deviceId);
-    await measure(analyser, context);
-    write("After switching AudioSession: " + session("play-and-record"));
-    await pause(450);
-    await snapshot(track, usb.deviceId);
-    await measure(analyser, context);
+    if (recordOnly) {
+      await snapshot(track, usb.deviceId);
+      write("MediaRecorder: recording in auto mode without Web Audio…");
+      recording = await recordSample(stream);
+    } else {
+      const source = context.createMediaStreamSource(stream);
+      const analyser = context.createAnalyser();
+      analyser.fftSize = 4096;
+      const silent = context.createGain();
+      silent.gain.value = 0;
+      source.connect(analyser).connect(silent).connect(context.destination);
+      write(`Web Audio: ${context.state}, ${context.sampleRate} Hz\n`);
+      write("Before switching AudioSession");
+      await snapshot(track, usb.deviceId);
+      await measure(analyser, context);
+      write("After switching AudioSession: " + session("play-and-record"));
+      await pause(450);
+      await snapshot(track, usb.deviceId);
+      await measure(analyser, context);
+    }
   } catch (error) {
     write(`${error.name}: ${error.message}`);
   } finally {
@@ -141,10 +184,36 @@ button.addEventListener("click", async () => {
       session("playback");
       session("auto");
     }
-    write("Capture stopped.");
-    button.disabled = false;
+    write("Capture stopped. " + (stream ? `Selected track: ${stream.getAudioTracks()[0]?.readyState}.` : ""));
+    try {
+      if (recording) {
+        write(`MediaRecorder output: ${recording.size} bytes (${recording.type || "type unknown"})`);
+        const OfflineAudioContext = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+        const decoder = new OfflineAudioContext(1, 1, 48000);
+        const decoded = await decoder.decodeAudioData(await recording.arrayBuffer());
+        write(`Decoded: ${decoded.duration.toFixed(2)} s, ${decoded.numberOfChannels} ch`);
+        for (let channel = 0; channel < decoded.numberOfChannels; channel++) {
+          const samples = decoded.getChannelData(channel);
+          const frames = [];
+          for (let i = Math.floor(decoded.sampleRate / 4); i + 4096 <= samples.length; i += 4096) {
+            frames.push(measureFrame(samples.subarray(i, i + 4096), decoded.sampleRate));
+          }
+          write(`Channel ${channel + 1}`);
+          if (frames.length >= 3) reportTone(frames);
+          else write("Too few samples for tone detection.");
+        }
+      }
+    } catch (error) {
+      write(`Recording decode failed: ${error.message}`);
+    } finally {
+      button.disabled = false;
+      recordButton.disabled = false;
+    }
   }
-});
+}
+
+button.addEventListener("click", () => runTest(false));
+recordButton.addEventListener("click", () => runTest(true));
 </script>
 </body>
 </html>
