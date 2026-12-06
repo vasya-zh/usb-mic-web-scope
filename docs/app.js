@@ -22,7 +22,10 @@ const audio = {
 };
 
 const builtIn = /built[ -]?in|\binternal\b|^(?:apple )?(?:iphone|ipad|macbook)\b/i;
-const pico = /rp2040|\badc mic\b|\bacc-mike\b/i;
+const pico = /\busb mic scope\b/i;
+// The ADC firmware maps half of its nominal 3.3 V reference to one PCM full scale.
+const toneInput = /\busb mic scope\s+1\s*kHz\b/i;
+const adcVoltsPerFS = 3.3 / 2;
 const isUSB = (label) => pico.test(label) || /\busb\b/i.test(label);
 const isInternal = (label) => builtIn.test(label) && !pico.test(label);
 const selectable = (device) => !isInternal(device.label);
@@ -35,9 +38,11 @@ let busy = false;
 let activePage = true;
 let failure;
 let capture;
+let probeStream;
 let context;
 let samples;
 let sampleRate;
+let voltsPerFS = 0;
 let autoScale = false;
 let lastMeasurement = -Infinity;
 let frame = 0;
@@ -87,6 +92,7 @@ function release(freeze = false) {
   const old = capture;
   capture = undefined;
   old.source.disconnect();
+  old.splitter?.disconnect();
   old.analyser.disconnect();
   old.silent.disconnect();
   stopStream(old.stream);
@@ -160,7 +166,29 @@ function captureDescription(device, settings) {
   ].map(([label, value]) => `${label} ${value === undefined ? "?" : value ? "on" : "off"}`);
   const rate = settings.sampleRate ? `${settings.sampleRate / 1000} kHz` : "rate unknown";
   const channels = settings.channelCount ? `${settings.channelCount} ch` : "channels unknown";
-  return `${device.label || "Selected input"} · Capture ${rate}, ${channels} · ${processing.join(" · ")}`;
+  const voltage = voltsPerFS ? " · ADC 3.3 V nominal" : "";
+  return `${device.label || "Selected input"} · Capture ${rate}, ${channels} · ${processing.join(" · ")}${voltage}`;
+}
+
+function formatAmplitude(fs) {
+  if (!voltsPerFS) return `${fs.toFixed(3)} FS`;
+  const volts = fs * voltsPerFS;
+  const magnitude = Math.abs(volts);
+  if (magnitude >= 1 || magnitude === 0) return `${Number(volts.toPrecision(3))} V`;
+  if (magnitude >= 0.001) return `${Number((volts * 1000).toPrecision(3))} mV`;
+  return `${Number((volts * 1e6).toPrecision(3))} µV`;
+}
+
+function showTriggerLevel() {
+  byId("level-value").textContent = formatAmplitude(Number(level.value));
+}
+
+function setVoltageScale(device) {
+  voltsPerFS = pico.test(device.label) && !toneInput.test(device.label) ? adcVoltsPerFS : 0;
+  for (const option of scale.options) {
+    option.textContent = voltsPerFS ? `${formatAmplitude(Number(option.value))}/div` : `${option.value} FS/div`;
+  }
+  showTriggerLevel();
 }
 
 function trackMatches(track, device) {
@@ -173,7 +201,7 @@ async function startInput(device, probeStream) {
   const stream = await openStream(device.deviceId);
   try {
     if (probeStream) stopStream(probeStream);
-    if (!activePage) return;
+    if (!activePage || document.hidden || !wanted) return;
     setSession("play-and-record");
     const track = stream.getAudioTracks()[0];
     if (!track || track.readyState !== "live" || !trackMatches(track, device)) {
@@ -193,12 +221,22 @@ async function startInput(device, probeStream) {
     }
     analyser.channelCount = 1;
     analyser.channelCountMode = "explicit";
+    let splitter;
+    if (pico.test(device.label)) {
+      // The Pico sends mono PCM. Read channel 1 before the analyser can downmix.
+      splitter = context.createChannelSplitter(2);
+      source.connect(splitter);
+      splitter.connect(analyser, 0);
+    } else {
+      source.connect(analyser);
+    }
     const silent = context.createGain();
     silent.gain.value = 0;
-    source.connect(analyser).connect(silent).connect(context.destination);
+    analyser.connect(silent).connect(context.destination);
     clearMeasurements();
+    setVoltageScale(device);
     capture = {
-      device, stream, track, source, analyser, silent,
+      device, stream, track, source, splitter, analyser, silent,
       buffer: new Float32Array(analyser.fftSize),
       description: captureDescription(device, track.getSettings()),
     };
@@ -225,7 +263,7 @@ async function refreshInputs({ probe = false, retry = false } = {}) {
     if (!capture) status.textContent = "Unable to list audio inputs.";
     return;
   }
-  if (!activePage || busy) return;
+  if (!activePage || document.hidden || busy) return;
   devices = visible;
   if (failure?.deviceId && devices.length && !devices.some(({ deviceId }) => deviceId === failure.deviceId)) {
     failure = undefined;
@@ -261,38 +299,39 @@ async function refreshInputs({ probe = false, retry = false } = {}) {
   updateButton();
   input.disabled = true;
   status.textContent = "Opening audio input…";
-  let probeStream;
   try {
     if (!device) {
       // iOS can hide USB IDs after switching AudioSession. Enumerate with the
       // discovery stream active and the session still in auto.
       probeStream = await openStream();
-      if (!activePage) return;
+      if (!activePage || document.hidden || !wanted) return;
       permission = "granted";
       devices = await listInputs();
       device = chooseDevice();
       if (!device && navigator.audioSession) {
         await new Promise((resolve) => setTimeout(resolve, 350));
-        if (!activePage) return;
+        if (!activePage || document.hidden || !wanted) return;
         devices = await listInputs();
         device = chooseDevice();
       }
     }
-    if (device && activePage) {
+    if (!activePage || document.hidden || !wanted) return;
+    if (device) {
       await startInput(device, probeStream);
       permission = "granted";
-    } else if (activePage) {
+    } else {
       status.textContent = devices.some(selectable) ? "Select the USB microphone." :
         "Connect a USB microphone. The browser has exposed no USB input.";
     }
   } catch (error) {
-    if (!activePage) return;
+    if (!activePage || document.hidden || !wanted) return;
     const blocked = error.name === "NotAllowedError" || error.name === "SecurityError";
     failure = { deviceId: blocked ? undefined : device?.deviceId };
     status.textContent = blocked ? "Microphone access blocked. Allow it in site settings, then tap Start." :
       `${error.message || "Unable to open the USB microphone."} Check the connection or choose an input.`;
   } finally {
     if (probeStream?.active) stopStream(probeStream);
+    probeStream = undefined;
     if (!capture) {
       await closeContext();
       resetSession();
@@ -341,8 +380,8 @@ function measure(data, rate) {
   }
   const frequency = periods >= 2 && longest <= shortest * 1.3 ? rate * periods / (last - first) : 0;
   byId("rate").textContent = `${rate / 1000} kHz`;
-  byId("peak").textContent = `${peak.toFixed(3)} FS`;
-  byId("rms").textContent = `${Math.sqrt(sum / data.length).toFixed(3)} FS`;
+  byId("peak").textContent = formatAmplitude(peak);
+  byId("rms").textContent = formatAmplitude(Math.sqrt(sum / data.length));
   byId("frequency").textContent = frequency ? `${frequency.toFixed(frequency < 100 ? 1 : 0)} Hz` : "—";
   if (autoScale) {
     const target = Math.max(Math.abs(min), Math.abs(max)) / 3.2;
@@ -488,7 +527,7 @@ scale.addEventListener("change", () => {
   drawSoon();
 });
 level.addEventListener("input", () => {
-  byId("level-value").textContent = `${Number(level.value).toFixed(3)} FS`;
+  showTriggerLevel();
   drawSoon();
 });
 auto.addEventListener("click", () => {
@@ -499,11 +538,39 @@ auto.addEventListener("click", () => {
 });
 new ResizeObserver(drawSoon).observe(canvas);
 
+function stopOnHide() {
+  if (!capture && !context && !busy) return;
+  const wasCapturing = !!capture;
+  wanted = false;
+  if (probeStream?.active) stopStream(probeStream);
+  release(true);
+  closeContext();
+  if (!wasCapturing) resetSession();
+  status.textContent = "Stopped";
+  updateButton();
+}
+
 async function init() {
   if (!media?.getUserMedia || !AudioContext) {
     status.textContent = "Microphone capture requires HTTPS and Web Audio.";
     return;
   }
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      stopOnHide();
+    } else {
+      refreshInputs();
+      drawSoon();
+    }
+  });
+  window.addEventListener("pagehide", () => {
+    activePage = false;
+    stopOnHide();
+  });
+  window.addEventListener("pageshow", () => {
+    activePage = true;
+    refreshInputs();
+  });
   try {
     const microphone = await navigator.permissions.query({ name: "microphone" });
     permission = microphone.state;
@@ -518,24 +585,6 @@ async function init() {
   media.addEventListener("devicechange", () => refreshInputs());
   // Some iOS builds omit devicechange events.
   setInterval(() => refreshInputs(), 1800);
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) {
-      if (capture) prepareContext();
-      refreshInputs();
-      drawSoon();
-    }
-  });
-  window.addEventListener("pagehide", () => {
-    activePage = false;
-    release();
-    closeContext().then(() => {
-      if (!context) resetSession();
-    });
-  });
-  window.addEventListener("pageshow", () => {
-    activePage = true;
-    refreshInputs();
-  });
   refreshInputs({ probe: permission === "granted" });
 }
 

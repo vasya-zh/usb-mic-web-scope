@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>USB audio diagnostic</title>
+  <title>USB Mic Scope diagnostic</title>
   <link rel="icon" href="data:,">
   <style>
     :root { color-scheme: dark; font: 16px system-ui, sans-serif; }
@@ -14,16 +14,16 @@
 </head>
 <body>
 <main>
-  <button id="test">Check ADC Mic by ID</button>
+  <button id="test">Check USB Mic Scope by ID</button>
   <label for="request-mode">Recorder request</label>
   <select id="request-mode">
-    <option value="id">ADC Mic ID only</option>
+    <option value="id">USB Mic Scope ID only</option>
     <option value="system">System input (may use iPhone mic)</option>
-    <option value="full">ADC Mic ID with scope settings</option>
+    <option value="full">USB Mic Scope ID with scope settings</option>
   </select>
   <button id="record">Record without Web Audio</button>
   <button id="copy" disabled>Copy report</button>
-  <p>Use the Pico's 1 kHz test firmware. The recorder may first ask you to find ADC Mic, then wait for a second tap before recording. No audio is saved.</p>
+  <p>Use the Pico's 1 kHz test firmware. The recorder may first ask you to find USB Mic Scope, then wait for a second tap before recording. No audio is saved.</p>
   <pre id="report" aria-live="polite"></pre>
 </main>
 <script>
@@ -88,7 +88,7 @@ async function snapshot(track, requestedId) {
 }
 
 const isPico = ({ label, deviceId }) =>
-  /\badc mic\b|\brp2040\b|\bacc-mike\b/i.test(label) &&
+  /\busb mic scope\b/i.test(label) &&
   deviceId && deviceId !== "default" && deviceId !== "communications";
 
 function measureFrame(data, sampleRate) {
@@ -119,9 +119,10 @@ function reportResult(detected) {
   write(`Pico signal: ${detected ? "1 kHz test tone present" : "unverified, no 1 kHz test tone found"}\n`);
 }
 
-async function measure(analyser, context) {
+async function measure(analyser, channels, context) {
   const data = new Float32Array(analyser.fftSize);
   const frames = [];
+  const channelPeaks = channels.map(() => 0);
   for (let frame = 0; frame < 5; frame++) {
     await pause(260);
     if (context.state !== "running") {
@@ -130,8 +131,16 @@ async function measure(analyser, context) {
     }
     analyser.getFloatTimeDomainData(data);
     frames.push(measureFrame(data, context.sampleRate));
+    for (const [index, channel] of channels.entries()) {
+      channel.getFloatTimeDomainData(data);
+      for (const sample of data) channelPeaks[index] = Math.max(channelPeaks[index], Math.abs(sample));
+    }
   }
-  reportResult(reportTone(frames));
+  const detected = reportTone(frames);
+  channelPeaks.forEach((peak, index) => {
+    write(`Channel ${index + 1} without downmix: peak ${peak.toFixed(4)} FS`);
+  });
+  reportResult(detected);
 }
 
 async function recordSample(stream) {
@@ -197,7 +206,7 @@ async function runTest(recordOnly) {
         usb = (await snapshot(probeTrack)).find(isPico);
       }
       if (!usb) {
-        write("ADC Mic has no selectable ID.");
+        write("USB Mic Scope has no selectable ID.");
         return;
       }
       if (recordOnly) {
@@ -225,20 +234,29 @@ async function runTest(recordOnly) {
       const silent = context.createGain();
       silent.gain.value = 0;
       source.connect(analyser).connect(silent).connect(context.destination);
+      const splitter = context.createChannelSplitter(2);
+      source.connect(splitter);
+      const channels = [0, 1].map((index) => {
+        const channel = context.createAnalyser();
+        channel.fftSize = analyser.fftSize;
+        splitter.connect(channel, index);
+        channel.connect(silent);
+        return channel;
+      });
       write(`Web Audio: ${context.state}, ${context.sampleRate} Hz\n`);
       write("Before switching AudioSession");
       await snapshot(track, usb.deviceId);
-      await measure(analyser, context);
+      await measure(analyser, channels, context);
       write("After switching AudioSession: " + session("play-and-record"));
       await pause(450);
       await snapshot(track, usb.deviceId);
-      await measure(analyser, context);
+      await measure(analyser, channels, context);
     }
   } catch (error) {
     write(`${error.name}: ${error.message}${error.constraint ? ` (${error.constraint})` : ""}`);
     if (recordOnly && !systemInput && ["NotFoundError", "OverconstrainedError"].includes(error.name)) {
       discoveredPico = undefined;
-      write("The selected ID is no longer available. Tap the recorder again to rediscover ADC Mic.");
+      write("The selected ID is no longer available. Tap the recorder again to rediscover USB Mic Scope.");
     }
   } finally {
     for (const opened of [probe, stream]) {
@@ -252,7 +270,7 @@ async function runTest(recordOnly) {
       session("auto");
     }
     write("Capture stopped. " + (stream ? `Selected track: ${stream.getAudioTracks()[0]?.readyState}.` : ""));
-    if (discoveryComplete) write("ADC Mic ID discovered. Tap the recorder again to open only ADC Mic.");
+    if (discoveryComplete) write("USB Mic Scope ID discovered. Tap the recorder again to open only USB Mic Scope.");
     try {
       if (recording) {
         write(`MediaRecorder output: ${recording.size} bytes (${recording.type || "type unknown"})`);

@@ -1,2 +1,2 @@
-# usb-mic-web-scope
+# USB Mic Scope
 
