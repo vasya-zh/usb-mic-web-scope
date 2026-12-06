@@ -4,6 +4,7 @@ const byId = (id) => document.getElementById(id);
 const canvas = byId("scope");
 const pen = canvas.getContext("2d");
 const run = byId("run");
+const monitor = byId("monitor");
 const input = byId("device");
 const status = byId("status");
 const time = byId("time");
@@ -92,9 +93,10 @@ function release(freeze = false) {
   const old = capture;
   capture = undefined;
   old.source.disconnect();
-  old.splitter?.disconnect();
+  old.splitter.disconnect();
   old.analyser.disconnect();
-  old.silent.disconnect();
+  old.monitorOutput.disconnect();
+  old.silentPlot?.disconnect();
   stopStream(old.stream);
   resetSession();
   if (!freeze) clearMeasurements();
@@ -103,6 +105,8 @@ function release(freeze = false) {
 function updateButton() {
   run.disabled = busy || !media?.getUserMedia || !AudioContext;
   run.textContent = capture && context?.state === "running" ? "Stop" : samples && !wanted ? "Run" : "Start";
+  monitor.disabled = !capture || context?.state !== "running";
+  monitor.setAttribute("aria-pressed", String(capture?.monitoring === true));
 }
 
 function prepareContext() {
@@ -220,26 +224,33 @@ async function startInput(device, probeStream) {
     if (time.selectedOptions[0].disabled) {
       time.value = Array.from(time.options).filter((option) => !option.disabled).at(-1).value;
     }
-    let splitter;
-    if (pico.test(device.label)) {
+    const splitter = context.createChannelSplitter(2);
+    const monitorOutput = context.createGain();
+    monitorOutput.gain.value = 0;
+    monitorOutput.connect(context.destination);
+    source.connect(splitter);
+
+    const firstChannel = pico.test(device.label);
+    let silentPlot;
+    if (firstChannel) {
       // The Pico sends mono PCM. Read channel 1 before the analyser can downmix.
-      splitter = context.createChannelSplitter(2);
-      source.connect(splitter);
       splitter.connect(analyser, 0);
+      analyser.connect(monitorOutput);
     } else {
       analyser.channelCount = 1;
       analyser.channelCountMode = "explicit";
-      source.connect(analyser);
+      silentPlot = context.createGain();
+      silentPlot.gain.value = 0;
+      source.connect(analyser).connect(silentPlot).connect(context.destination);
+      splitter.connect(monitorOutput, 0);
     }
-    const silent = context.createGain();
-    silent.gain.value = 0;
-    analyser.connect(silent).connect(context.destination);
     clearMeasurements();
     setVoltageScale(device);
     capture = {
-      device, stream, track, source, splitter, analyser, silent,
+      device, stream, track, source, splitter, analyser, monitorOutput, silentPlot,
+      monitoring: false,
       buffer: new Float32Array(analyser.fftSize),
-      description: captureDescription(device, track.getSettings(), Boolean(splitter)),
+      description: captureDescription(device, track.getSettings(), firstChannel),
     };
     track.addEventListener("ended", () => {
       if (capture?.track === track) {
@@ -511,6 +522,13 @@ run.addEventListener("click", () => {
   wanted = true;
   prepareContext();
   refreshInputs({ probe: true, retry: true });
+});
+
+monitor.addEventListener("click", () => {
+  if (!capture || context?.state !== "running") return;
+  capture.monitoring = !capture.monitoring;
+  capture.monitorOutput.gain.setTargetAtTime(capture.monitoring ? 1 : 0, context.currentTime, 0.005);
+  updateButton();
 });
 
 input.addEventListener("change", () => {

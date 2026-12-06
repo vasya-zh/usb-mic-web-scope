@@ -6,13 +6,14 @@
   <meta name="color-scheme" content="dark">
   <title>USB Mic Scope</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="style.css">
-  <script src="app.js?v=channel-1" defer></script>
+  <link rel="stylesheet" href="style.css?v=monitor">
+  <script src="app.js?v=monitor" defer></script>
 </head>
 <body>
   <main>
     <header>
       <button id="run" type="button" disabled>Start</button>
+      <button id="monitor" type="button" aria-label="Monitor channel 1" aria-pressed="false" disabled>Monitor</button>
       <select id="device" aria-label="Audio input" hidden></select>
       <p id="status" role="status">Checking audio inputs…</p>
     </header>
