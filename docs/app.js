@@ -158,7 +158,7 @@ function showInputs(device) {
   input.hidden = choices.length === 0 || (choices.length === 1 && !!device && !manual && !failure);
 }
 
-function captureDescription(device, settings) {
+function captureDescription(device, settings, firstChannel) {
   const processing = [
     ["AGC", settings.autoGainControl],
     ["NS", settings.noiseSuppression],
@@ -166,8 +166,9 @@ function captureDescription(device, settings) {
   ].map(([label, value]) => `${label} ${value === undefined ? "?" : value ? "on" : "off"}`);
   const rate = settings.sampleRate ? `${settings.sampleRate / 1000} kHz` : "rate unknown";
   const channels = settings.channelCount ? `${settings.channelCount} ch` : "channels unknown";
+  const channelSource = firstChannel ? " · Plot: Ch 1" : "";
   const voltage = voltsPerFS ? " · ADC 3.3 V nominal" : "";
-  return `${device.label || "Selected input"} · Capture ${rate}, ${channels} · ${processing.join(" · ")}${voltage}`;
+  return `${device.label || "Selected input"} · Capture ${rate}, ${channels}${channelSource} · ${processing.join(" · ")}${voltage}`;
 }
 
 function formatAmplitude(fs) {
@@ -219,8 +220,6 @@ async function startInput(device, probeStream) {
     if (time.selectedOptions[0].disabled) {
       time.value = Array.from(time.options).filter((option) => !option.disabled).at(-1).value;
     }
-    analyser.channelCount = 1;
-    analyser.channelCountMode = "explicit";
     let splitter;
     if (pico.test(device.label)) {
       // The Pico sends mono PCM. Read channel 1 before the analyser can downmix.
@@ -228,6 +227,8 @@ async function startInput(device, probeStream) {
       source.connect(splitter);
       splitter.connect(analyser, 0);
     } else {
+      analyser.channelCount = 1;
+      analyser.channelCountMode = "explicit";
       source.connect(analyser);
     }
     const silent = context.createGain();
@@ -238,7 +239,7 @@ async function startInput(device, probeStream) {
     capture = {
       device, stream, track, source, splitter, analyser, silent,
       buffer: new Float32Array(analyser.fftSize),
-      description: captureDescription(device, track.getSettings()),
+      description: captureDescription(device, track.getSettings(), Boolean(splitter)),
     };
     track.addEventListener("ended", () => {
       if (capture?.track === track) {
