@@ -2,7 +2,7 @@
 
 Browser oscilloscope for a Raspberry Pi Pico USB microphone. Open the published HTTPS page, select the USB input if prompted and press **Start**. The top-right label shows the loaded web version and source revision. [Oscilloscope](https://vasya-zh.github.io/usb-mic-web-scope/)
 
-Both stereo channels are shown by default. **Ch 1** and **Ch 2** toggle their traces and monitoring independently. **Ch 2 offset** shifts the red trace on screen. **Monitor** plays selected stereo channels on the left and right of a stereo system output. **Stop** freezes the plot and releases the input.
+Both stereo channels are shown by default. **Ch 1** and **Ch 2** toggle their traces, FFT spectra and monitoring independently. **Frequency** reports the strongest non-DC FFT peak. **Ch 2 offset** starts at the measured peak amplitude of channel 2 and can be adjusted with the slider below the plot. **Monitor** plays selected stereo channels on the left and right of a stereo system output. **Stop** freezes the plot and releases the input.
 
 **USB Mic Scope ADC 2ch** and **USB Mic Scope ADC 2ch L** show nominal voltages based on a 3.3 V reference. **Check USB Mic Scope by ID** measures both channels' levels and relative phase with an external 1 kHz tone. [Diagnostic](https://vasya-zh.github.io/usb-mic-web-scope/usb-diagnostic.html)
 

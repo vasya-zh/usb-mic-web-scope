@@ -3,6 +3,8 @@
 const byId = (id) => document.getElementById(id);
 const canvas = byId("scope");
 const pen = canvas.getContext("2d");
+const spectrumCanvas = byId("spectrum");
+const spectrumPen = spectrumCanvas.getContext("2d");
 const run = byId("run");
 const monitor = byId("monitor");
 const stereoChannels = byId("stereo-channels");
@@ -35,6 +37,7 @@ const stereoAdcInput = /\busb mic scope adc 2ch\b/i;
 const sixChannelInput = /\busb mic scope 6ch\b/i;
 const toneInput = /\busb mic scope\s+1\s*kHz\b/i;
 const channelColors = ["#ffe15a", "#ff7070", "#71dcff", "#cf9aff", "#94df7c", "#ffb56b"];
+const spectrumColors = ["#65dcff", "#d397ff"];
 // The ADC firmware maps half of its nominal 3.3 V reference to one PCM full scale.
 const adcVoltsPerFS = 3.3 / 2;
 const isUSB = (label) => pico.test(label) || /\busb\b/i.test(label);
@@ -52,9 +55,13 @@ let capture;
 let probeStream;
 let context;
 let traces = [];
+let spectra = [];
 let sampleRate;
 let voltsPerFS = 0;
 let autoScale = false;
+let scaleManuallySet = false;
+let automaticOffset = true;
+let channel2Peak = 0;
 let lastMeasurement = -Infinity;
 let frame = 0;
 const retryableInputErrors = new Set(["NotReadableError", "AbortError", "NotFoundError"]);
@@ -95,9 +102,11 @@ async function closeContext() {
 
 function clearMeasurements() {
   traces = [];
+  spectra = [];
   sampleRate = undefined;
   lastMeasurement = -Infinity;
   for (const id of ["rate", "peak", "rms", "frequency"]) byId(id).textContent = "—";
+  drawSpectrum();
   drawSoon();
 }
 
@@ -246,6 +255,7 @@ async function startInput(device, probeStream) {
     prepareContext();
     const source = context.createMediaStreamSource(stream);
     const analyser = context.createAnalyser();
+    analyser.smoothingTimeConstant = 0;
     // Keep at least one full 200 ms sweep plus a trigger search interval.
     analyser.fftSize = Math.min(32768, 2 ** Math.ceil(Math.log2(context.sampleRate * 0.3)));
     for (const option of time.options) {
@@ -279,6 +289,7 @@ async function startInput(device, probeStream) {
       for (let index = 1; index < channelCount; index++) {
         const extra = context.createAnalyser();
         extra.fftSize = analyser.fftSize;
+        extra.smoothingTimeConstant = 0;
         splitter.connect(extra, index);
         extraAnalysers.push(extra);
       }
@@ -301,6 +312,9 @@ async function startInput(device, probeStream) {
     }
     clearMeasurements();
     setVoltageScale(device);
+    automaticOffset = true;
+    channel2Peak = 0;
+    showOffset();
     capture = {
       device, stream, track, source, splitter, analyser, extraAnalysers, monitorOutput, silentPlot,
       stereoOutput, stereoGains,
@@ -309,6 +323,8 @@ async function startInput(device, probeStream) {
       plotIndex: 0,
       buffer: new Float32Array(analyser.fftSize),
       rightBuffer: stereoOutput ? new Float32Array(analyser.fftSize) : undefined,
+      spectra: Array.from({ length: stereoOutput ? 2 : 1 }, () => new Float32Array(analyser.frequencyBinCount)),
+      fitStereoOnce: !!stereoOutput && !scaleManuallySet,
       description: captureDescription(device, track.getSettings(),
         stereoOutput ? "Ch 1 + Ch 2" : firstChannel ? "Ch 1" : ""),
     };
@@ -429,7 +445,7 @@ async function refreshInputs({ probe = false, retry = false } = {}) {
   }
 }
 
-function measure(data, rate) {
+function measure(data) {
   let min = Infinity;
   let max = -Infinity;
   let sum = 0;
@@ -438,43 +454,64 @@ function measure(data, rate) {
     max = Math.max(max, value);
     sum += value * value;
   }
-  const peak = max - min;
-  const center = (max + min) / 2;
-  const hysteresis = peak * 0.15;
-  let armed = false;
-  let first;
-  let last;
-  let periods = 0;
-  let shortest = Infinity;
-  let longest = 0;
-  if (peak >= 0.002) {
-    for (let i = 1; i < data.length; i++) {
-      if (data[i] < center - hysteresis) armed = true;
-      if (!armed || data[i - 1] >= center || data[i] < center) continue;
-      armed = false;
-      const crossing = i - 1 + (center - data[i - 1]) / (data[i] - data[i - 1]);
-      if (last !== undefined) {
-        const period = crossing - last;
-        shortest = Math.min(shortest, period);
-        longest = Math.max(longest, period);
-        periods++;
-      } else {
-        first = crossing;
-      }
-      last = crossing;
-    }
-  }
-  const frequency = periods >= 2 && longest <= shortest * 1.3 ? rate * periods / (last - first) : 0;
-  return { min, max, peak, rms: Math.sqrt(sum / data.length), frequency };
+  return { min, max, peak: max - min, rms: Math.sqrt(sum / data.length) };
 }
 
-function showMeasurements() {
-  const readings = traces.map(({ data }) => measure(data, sampleRate));
+function frequencyLabel(hz) {
+  return hz ? `${hz.toFixed(hz < 100 ? 1 : 0)} Hz` : "—";
+}
+
+function findPeaks(bins, rate) {
+  const strongest = [];
+  for (let bin = 1; bin < bins.length; bin++) {
+    const level = bins[bin];
+    const left = bins[bin - 1], right = bins[bin + 1] ?? -Infinity;
+    if (level <= -135 || level < left || level <= right) continue;
+    const index = strongest.findIndex((peak) => peak.level < level);
+    if (index >= 0) strongest.splice(index, 0, { bin, level });
+    else if (strongest.length < 6) strongest.push({ bin, level });
+    if (strongest.length > 6) strongest.pop();
+  }
+  return strongest.filter(({ level }) => level >= strongest[0].level - 32).map(({ bin, level }) => {
+    const left = bins[bin - 1], right = bins[bin + 1];
+    const curve = left - 2 * level + right;
+    const delta = Number.isFinite(curve) && curve < 0 ? 0.5 * (left - right) / curve : 0;
+    return { bin, level, frequency: (bin + delta) * rate / (2 * bins.length) };
+  });
+}
+
+function offsetDivisions(divisionScale = Number(scale.value)) {
+  return automaticOffset ? channel2Peak / divisionScale : Number(ch2Offset.value);
+}
+
+function showOffset() {
+  const divisions = Math.round(offsetDivisions() * 100) / 100;
+  if (automaticOffset) ch2Offset.value = divisions;
+  offsetValue.textContent = `${divisions > 0 ? "+" : ""}${divisions} div`;
+  ch2Offset.setAttribute("aria-valuetext", `${divisions} divisions`);
+}
+
+function showMeasurements(refreshSpectrum = true) {
+  if (refreshSpectrum) {
+    spectra = traces.map(({ analyser, bins, channel }) => {
+      analyser.getFloatFrequencyData(bins);
+      return { bins, channel, peaks: findPeaks(bins, sampleRate) };
+    });
+    drawSpectrum();
+  }
+  const readings = traces.map(({ data }, index) => ({
+    ...measure(data), frequency: spectra[index]?.peaks[0]?.frequency,
+  }));
+  const rightIndex = traces.findIndex(({ movable }) => movable);
+  if (automaticOffset && rightIndex >= 0) {
+    const { min, max } = readings[rightIndex];
+    channel2Peak = Math.max(Math.abs(min), Math.abs(max));
+  }
   byId("rate").textContent = `${sampleRate / 1000} kHz`;
   for (const [id, format] of [
     ["peak", formatAmplitude],
     ["rms", formatAmplitude],
-    ["frequency", (hz) => hz ? `${hz.toFixed(hz < 100 ? 1 : 0)} Hz` : "—"],
+    ["frequency", frequencyLabel],
   ]) {
     const field = byId(id);
     if (readings.length === 1) {
@@ -483,17 +520,96 @@ function showMeasurements() {
       field.replaceChildren(...readings.map((reading, index) => {
         const value = document.createElement("span");
         value.className = "channel-reading";
-        value.style.color = traces[index].color;
-        value.setAttribute("aria-label", `Channel ${index + 1}: ${format(reading[id])}`);
+        value.style.color = id === "frequency" ? spectrumColors[traces[index].channel] : traces[index].color;
+        value.setAttribute("aria-label", `Channel ${traces[index].channel + 1}: ${format(reading[id])}`);
         value.textContent = format(reading[id]);
         return value;
       }));
     }
   }
-  if (autoScale) {
-    const target = Math.max(...readings.map(({ min, max }) => Math.max(Math.abs(min), Math.abs(max)))) / 3.2;
-    const option = Array.from(scale.options).find(({ value }) => Number(value) >= target);
-    scale.value = (option || scale.options[scale.length - 1]).value;
+  const initialFit = capture?.fitStereoOnce && channel2Peak >= 0.002;
+  if (autoScale || initialFit) {
+    const fit = Array.from(scale.options).find(({ value }) => {
+      const step = Number(value);
+      return (autoScale || step >= Number(scale.value)) && readings.every(({ min, max }, index) => {
+        const shift = index === rightIndex ? offsetDivisions(step) * step : 0;
+        return Math.max(Math.abs(min + shift), Math.abs(max + shift)) <= 3.8 * step;
+      });
+    });
+    scale.value = (fit || scale.options[scale.length - 1]).value;
+    if (capture) capture.fitStereoOnce = false;
+  }
+  if (rightIndex >= 0) showOffset();
+}
+
+function drawSpectrum() {
+  const width = spectrumCanvas.clientWidth;
+  const height = spectrumCanvas.clientHeight;
+  if (!width || !height) return;
+  const dpr = window.devicePixelRatio || 1;
+  const pixelsWide = Math.round(width * dpr), pixelsHigh = Math.round(height * dpr);
+  if (spectrumCanvas.width !== pixelsWide || spectrumCanvas.height !== pixelsHigh) {
+    spectrumCanvas.width = pixelsWide;
+    spectrumCanvas.height = pixelsHigh;
+  }
+  const ctx = spectrumPen;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  ctx.font = "10px system-ui, sans-serif";
+  ctx.lineWidth = 1;
+  ctx.textBaseline = "alphabetic";
+  const top = 23, bottom = height - 14;
+  const y = (db) => bottom - Math.max(0, Math.min(1, (db + 120) / 120)) * (bottom - top);
+  ctx.strokeStyle = "#233237";
+  ctx.fillStyle = "#aab9bc";
+  ctx.beginPath();
+  ctx.moveTo(0, bottom);
+  ctx.lineTo(width, bottom);
+  for (let tick = 0; tick <= 4; tick++) {
+    const x = tick * width / 4;
+    ctx.moveTo(x, top);
+    ctx.lineTo(x, bottom);
+    if (sampleRate) {
+      ctx.textAlign = tick === 0 ? "left" : tick === 4 ? "right" : "center";
+      const khz = tick * sampleRate / 8000;
+      ctx.fillText(khz ? `${Number(khz.toPrecision(3))} kHz` : "0", x, height - 3);
+    }
+  }
+  ctx.stroke();
+  ctx.textAlign = "left";
+  if (!spectra.length) ctx.fillText("FFT", 6, 12);
+
+  for (const { bins, channel, peaks } of spectra) {
+    ctx.strokeStyle = ctx.fillStyle = spectrumColors[channel ?? 0];
+    ctx.beginPath();
+    ctx.moveTo(0, bottom);
+    for (let x = 0; x < width; x++) {
+      const start = Math.max(1, Math.floor(x * bins.length / width));
+      const end = Math.min(bins.length, Math.max(start + 1, Math.floor((x + 1) * bins.length / width)));
+      let level = -Infinity;
+      for (let bin = start; bin < end; bin++) level = Math.max(level, bins[bin]);
+      ctx.lineTo(x, y(level));
+    }
+    ctx.stroke();
+    const occupied = [];
+    const labelY = 10 + (channel ?? 0) * 11;
+    const leftMargin = channel === undefined ? 4 : 33;
+    if (channel !== undefined) ctx.fillText(`Ch ${channel + 1}`, 4, labelY);
+    for (const { frequency, level } of peaks) {
+      const peakX = 2 * frequency * width / sampleRate;
+      const label = frequencyLabel(frequency);
+      const size = ctx.measureText(label).width;
+      const target = peakX - size / 2;
+      const choices = [target, ...occupied.flatMap(([start, end]) => [start - size - 5, end + 5])];
+      const x = choices.map((left) => Math.max(leftMargin, Math.min(width - size - 4, left)))
+        .sort((a, b) => Math.abs(a - target) - Math.abs(b - target))
+        .find((left) => occupied.every(([start, end]) => left + size + 4 <= start || left >= end + 4));
+      if (x === undefined) continue;
+      occupied.push([x, x + size]);
+      ctx.fillText(label, x, labelY);
+      ctx.fillRect(Math.round(peakX) - 1, y(level) - 1, 3, 3);
+      if (occupied.length === 3) break;
+    }
   }
 }
 
@@ -509,12 +625,14 @@ function render(now) {
         if (!capture.visibleChannels[index]) return [];
         const data = index === 0 ? capture.buffer : capture.rightBuffer;
         analyser.getFloatTimeDomainData(data);
-        return [{ data, color: channelColors[index], movable: index === 1 }];
+        return [{ data, analyser, bins: capture.spectra[index], channel: index,
+          color: channelColors[index], movable: index === 1 }];
       });
     } else {
       const analyser = capture.extraAnalysers[capture.plotIndex - 1] ?? capture.analyser;
       analyser.getFloatTimeDomainData(capture.buffer);
-      traces = [{ data: capture.buffer, color: capture.extraAnalysers.length ? channelColors[capture.plotIndex] : "#62e5bc" }];
+      traces = [{ data: capture.buffer, analyser, bins: capture.spectra[0],
+        color: capture.extraAnalysers.length ? channelColors[capture.plotIndex] : "#62e5bc" }];
     }
     sampleRate = context.sampleRate;
     if (traces.length && now - lastMeasurement >= 170) {
@@ -553,7 +671,7 @@ function render(now) {
   pen.stroke();
 
   const y = (value) => height * (0.5 - value / (8 * Number(scale.value)));
-  const offsetPixels = Number(ch2Offset.value) * height / 8;
+  const offsetPixels = offsetDivisions() * height / 8;
   const shiftedY = (value) => y(value) - offsetPixels;
   const threshold = Number(level.value);
   const triggerY = (traces[0]?.movable ? shiftedY : y)(threshold);
@@ -678,8 +796,11 @@ input.addEventListener("change", () => {
 
 time.addEventListener("change", drawSoon);
 scale.addEventListener("change", () => {
+  scaleManuallySet = true;
+  if (capture) capture.fitStereoOnce = false;
   autoScale = false;
   auto.setAttribute("aria-pressed", "false");
+  showOffset();
   drawSoon();
 });
 level.addEventListener("input", () => {
@@ -687,18 +808,18 @@ level.addEventListener("input", () => {
   drawSoon();
 });
 ch2Offset.addEventListener("input", () => {
-  const divisions = Number(ch2Offset.value);
-  offsetValue.textContent = `${divisions > 0 ? "+" : ""}${divisions} div`;
-  ch2Offset.setAttribute("aria-valuetext", `${divisions} divisions`);
+  automaticOffset = false;
+  showOffset();
   drawSoon();
 });
 auto.addEventListener("click", () => {
   autoScale = !autoScale;
   auto.setAttribute("aria-pressed", String(autoScale));
-  if (autoScale && traces.length) showMeasurements();
+  if (autoScale && traces.length) showMeasurements(false);
   drawSoon();
 });
 new ResizeObserver(drawSoon).observe(canvas);
+new ResizeObserver(drawSpectrum).observe(spectrumCanvas);
 
 function stopOnHide() {
   if (!capture && !context && !busy) return;

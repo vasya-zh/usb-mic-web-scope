@@ -64,7 +64,8 @@ button[aria-pressed="true"] { border-color: var(--trace); color: var(--trace); }
 :focus-visible { outline: 2px solid var(--trace); outline-offset: 2px; }
 
 .plot {
-  position: relative;
+  display: grid;
+  grid-template-rows: clamp(3.75rem, 11dvh, 5rem) minmax(0, 1fr);
   min-width: 0;
   overflow: hidden;
   border: 1px solid var(--border);
@@ -72,26 +73,14 @@ button[aria-pressed="true"] { border-color: var(--trace); color: var(--trace); }
   background: #0c1214;
 }
 
+.waveform, .spectrum { position: relative; min-height: 0; }
+.spectrum { border-bottom: 1px solid var(--border); background: #10191c; }
 canvas { position: absolute; width: 100%; height: 100%; display: block; }
-.plot-tools, #plot-channel { position: absolute; top: 0.5rem; left: 0.5rem; }
-.plot-tools { right: 5.25rem; display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; pointer-events: none; }
-.plot-tools > * { pointer-events: auto; }
+#stereo-channels, #plot-channel { position: absolute; top: 0.5rem; left: 0.5rem; }
 #stereo-channels { display: flex; gap: 0.35rem; }
 #channel-1 { --trace: #ffe15a; }
 #channel-2 { --trace: #ff7070; }
-#ch2-offset-control {
-  width: 8rem;
-  max-width: 100%;
-  padding: 0.2rem 0.35rem 0;
-  border: 1px solid var(--border);
-  border-radius: 0.45rem;
-  background: var(--panel);
-  color: var(--muted);
-  font-size: 0.72rem;
-}
-#ch2-offset-control span { display: flex; justify-content: space-between; gap: 0.25rem; }
 #ch2-offset-value { color: #ff7070; font-variant-numeric: tabular-nums; }
-#ch2-offset { display: block; width: 100%; height: 28px; margin: 0; accent-color: #ff7070; }
 #trigger-state {
   position: absolute;
   right: 0.5rem;
@@ -121,19 +110,29 @@ canvas { position: absolute; width: 100%; height: 100%; display: block; }
 
 .controls {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   align-items: end;
   gap: 0.35rem 0.65rem;
 }
 
+.controls > * { grid-column: span 3; min-width: 0; }
+.controls:has(#ch2-offset-control:not([hidden])) > :is(.trigger, #ch2-offset-control, #auto) { grid-column: span 2; }
 .controls label { display: grid; gap: 0.2rem; }
 .controls select { width: 100%; }
-.trigger span { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 0.3rem; }
+.trigger span, #ch2-offset-control span { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 0.3rem; }
 .trigger output { color: #f0bf75; font-variant-numeric: tabular-nums; }
-.trigger input { width: 100%; height: 44px; margin: 0; accent-color: #f0bf75; }
+.trigger input, #ch2-offset { width: 100%; height: 44px; margin: 0; accent-color: #f0bf75; }
+#ch2-offset { accent-color: #ff7070; }
 
 @media (max-width: 30rem) {
   #device { grid-column: 1 / -1; }
+}
+
+@media (orientation: portrait) and (max-height: 40rem) {
+  main {
+    grid-template-rows: auto minmax(9.75rem, 1fr) auto auto;
+    row-gap: 0.45rem;
+  }
 }
 
 @media (orientation: landscape) and (min-width: 34rem) {
@@ -143,12 +142,18 @@ canvas { position: absolute; width: 100%; height: 100%; display: block; }
     row-gap: 0.45rem;
   }
   header { grid-column: 1 / -1; grid-template-columns: auto auto minmax(0, max-content) minmax(0, 1fr) auto; align-items: center; }
-  #device { max-width: 14rem; }
+  #device { max-width: min(14rem, 23vw); }
   #build-info { grid-area: 1 / 5; }
   #status { grid-area: 1 / 4; }
   .plot { grid-column: 1; grid-row: 2; }
   .metrics { grid-column: 1; grid-row: 3; }
   .metrics div { padding-block: 0.3rem; line-height: 1.15; }
   .controls { grid-column: 2; grid-row: 2 / span 2; align-content: start; }
-  .controls label, .controls button { grid-column: 1 / -1; }
+  .controls > *, .controls:has(#ch2-offset-control:not([hidden])) > #auto { grid-column: 1 / -1; }
+  .controls:has(#ch2-offset-control:not([hidden])) > label { grid-column: span 3; }
+}
+
+@media (orientation: landscape) and (min-width: 34rem) and (max-width: 40rem) {
+  main { grid-template-columns: minmax(0, 1fr) 13rem; }
+  #status { font-size: 0.75rem; line-height: 1.15; }
 }
