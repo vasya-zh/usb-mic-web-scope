@@ -5,6 +5,7 @@ const canvas = byId("scope");
 const pen = canvas.getContext("2d");
 const run = byId("run");
 const monitor = byId("monitor");
+const channel2 = byId("channel-2");
 const input = byId("device");
 const status = byId("status");
 const time = byId("time");
@@ -24,8 +25,9 @@ const audio = {
 
 const builtIn = /built[ -]?in|\binternal\b|^(?:apple )?(?:iphone|ipad|macbook)\b/i;
 const pico = /\busb mic scope\b/i;
-// The ADC firmware maps half of its nominal 3.3 V reference to one PCM full scale.
+const stereoInput = /\busb mic scope stereo\b/i;
 const toneInput = /\busb mic scope\s+1\s*kHz\b/i;
+// The ADC firmware maps half of its nominal 3.3 V reference to one PCM full scale.
 const adcVoltsPerFS = 3.3 / 2;
 const isUSB = (label) => pico.test(label) || /\busb\b/i.test(label);
 const isInternal = (label) => builtIn.test(label) && !pico.test(label);
@@ -56,10 +58,10 @@ function setSession(type) {
   }
 }
 
-function openStream(deviceId) {
+function openStream(deviceId, channels = 1) {
   setSession("auto");
   return media.getUserMedia({
-    audio: deviceId ? { ...audio, deviceId: { exact: deviceId } } : audio,
+    audio: deviceId ? { ...audio, channelCount: { ideal: channels }, deviceId: { exact: deviceId } } : audio,
   });
 }
 
@@ -95,6 +97,7 @@ function release(freeze = false) {
   old.source.disconnect();
   old.splitter.disconnect();
   old.analyser.disconnect();
+  old.secondAnalyser?.disconnect();
   old.monitorOutput.disconnect();
   old.silentPlot?.disconnect();
   stopStream(old.stream);
@@ -107,6 +110,8 @@ function updateButton() {
   run.textContent = capture && context?.state === "running" ? "Stop" : samples && !wanted ? "Run" : "Start";
   monitor.disabled = !capture || context?.state !== "running";
   monitor.setAttribute("aria-pressed", String(capture?.monitoring === true));
+  channel2.hidden = !capture?.secondAnalyser;
+  channel2.setAttribute("aria-pressed", String(capture?.secondChannel === true));
 }
 
 function prepareContext() {
@@ -162,7 +167,7 @@ function showInputs(device) {
   input.hidden = choices.length === 0 || (choices.length === 1 && !!device && !manual && !failure);
 }
 
-function captureDescription(device, settings, firstChannel) {
+function captureDescription(device, settings, plotChannel) {
   const processing = [
     ["AGC", settings.autoGainControl],
     ["NS", settings.noiseSuppression],
@@ -170,7 +175,7 @@ function captureDescription(device, settings, firstChannel) {
   ].map(([label, value]) => `${label} ${value === undefined ? "?" : value ? "on" : "off"}`);
   const rate = settings.sampleRate ? `${settings.sampleRate / 1000} kHz` : "rate unknown";
   const channels = settings.channelCount ? `${settings.channelCount} ch` : "channels unknown";
-  const channelSource = firstChannel ? " · Plot: Ch 1" : "";
+  const channelSource = plotChannel ? ` · Plot: Ch ${plotChannel}` : "";
   const voltage = voltsPerFS ? " · ADC 3.3 V nominal" : "";
   return `${device.label || "Selected input"} · Capture ${rate}, ${channels}${channelSource} · ${processing.join(" · ")}${voltage}`;
 }
@@ -189,7 +194,8 @@ function showTriggerLevel() {
 }
 
 function setVoltageScale(device) {
-  voltsPerFS = pico.test(device.label) && !toneInput.test(device.label) ? adcVoltsPerFS : 0;
+  voltsPerFS = pico.test(device.label) && !toneInput.test(device.label) &&
+    !stereoInput.test(device.label) ? adcVoltsPerFS : 0;
   for (const option of scale.options) {
     option.textContent = voltsPerFS ? `${formatAmplitude(Number(option.value))}/div` : `${option.value} FS/div`;
   }
@@ -203,7 +209,8 @@ function trackMatches(track, device) {
 }
 
 async function startInput(device, probeStream) {
-  const stream = await openStream(device.deviceId);
+  const stereo = stereoInput.test(device.label);
+  const stream = await openStream(device.deviceId, stereo ? 2 : 1);
   try {
     if (probeStream) stopStream(probeStream);
     if (!activePage || document.hidden || !wanted) return;
@@ -233,7 +240,7 @@ async function startInput(device, probeStream) {
     const firstChannel = pico.test(device.label);
     let silentPlot;
     if (firstChannel) {
-      // The Pico sends mono PCM. Read channel 1 before the analyser can downmix.
+      // Take channel 1 directly to avoid attenuation from downmixing.
       splitter.connect(analyser, 0);
       analyser.connect(monitorOutput);
     } else {
@@ -244,13 +251,23 @@ async function startInput(device, probeStream) {
       source.connect(analyser).connect(silentPlot).connect(context.destination);
       splitter.connect(monitorOutput, 0);
     }
+    let secondAnalyser;
+    if (stereo) {
+      silentPlot = context.createGain();
+      silentPlot.gain.value = 0;
+      secondAnalyser = context.createAnalyser();
+      secondAnalyser.fftSize = analyser.fftSize;
+      splitter.connect(secondAnalyser, 1);
+      secondAnalyser.connect(silentPlot).connect(context.destination);
+    }
     clearMeasurements();
     setVoltageScale(device);
     capture = {
-      device, stream, track, source, splitter, analyser, monitorOutput, silentPlot,
+      device, stream, track, source, splitter, analyser, secondAnalyser, monitorOutput, silentPlot,
       monitoring: false,
+      secondChannel: false,
       buffer: new Float32Array(analyser.fftSize),
-      description: captureDescription(device, track.getSettings(), firstChannel),
+      description: captureDescription(device, track.getSettings(), firstChannel ? 1 : 0),
     };
     track.addEventListener("ended", () => {
       if (capture?.track === track) {
@@ -409,7 +426,8 @@ function drawSoon() {
 function render(now) {
   frame = 0;
   if (capture && context.state === "running" && !capture.track.muted && activePage && !document.hidden) {
-    capture.analyser.getFloatTimeDomainData(capture.buffer);
+    const analyser = capture.secondChannel ? capture.secondAnalyser : capture.analyser;
+    analyser.getFloatTimeDomainData(capture.buffer);
     samples = capture.buffer;
     sampleRate = context.sampleRate;
     if (now - lastMeasurement >= 170) {
@@ -529,6 +547,15 @@ monitor.addEventListener("click", () => {
   capture.monitoring = !capture.monitoring;
   capture.monitorOutput.gain.setTargetAtTime(capture.monitoring ? 1 : 0, context.currentTime, 0.005);
   updateButton();
+});
+
+channel2.addEventListener("click", () => {
+  if (!capture?.secondAnalyser) return;
+  capture.secondChannel = !capture.secondChannel;
+  capture.description = captureDescription(capture.device, capture.track.getSettings(),
+    capture.secondChannel ? 2 : 1);
+  clearMeasurements();
+  showCaptureState();
 });
 
 input.addEventListener("change", () => {

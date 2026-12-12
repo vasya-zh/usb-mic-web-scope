@@ -23,7 +23,7 @@
   </select>
   <button id="record">Record without Web Audio</button>
   <button id="copy" disabled>Copy report</button>
-  <p>Use the Pico's 1 kHz test firmware. The recorder may first ask you to find USB Mic Scope, then wait for a second tap before recording. No audio is saved.</p>
+  <p>For the stereo test, use USB Mic Scope Stereo and choose Check USB Mic Scope by ID. Expect 1 kHz on channel 1 and 2 kHz on channel 2. No audio is saved.</p>
   <pre id="report" aria-live="polite"></pre>
 </main>
 <script>
@@ -91,8 +91,8 @@ const isPico = ({ label, deviceId }) =>
   /\busb mic scope\b/i.test(label) &&
   deviceId && deviceId !== "default" && deviceId !== "communications";
 
-function measureFrame(data, sampleRate) {
-  const step = 2 * Math.PI * 1000 / sampleRate;
+function measureFrame(data, sampleRate, frequency = 1000) {
+  const step = 2 * Math.PI * frequency / sampleRate;
   let real = 0, imaginary = 0, power = 0;
   let peak = 0;
   for (let i = 0; i < data.length; i++) {
@@ -119,10 +119,11 @@ function reportResult(detected) {
   write(`Pico signal: ${detected ? "1 kHz test tone present" : "unverified, no 1 kHz test tone found"}\n`);
 }
 
-async function measure(analyser, channels, context) {
+async function measure(analyser, channels, context, stereo) {
   const data = new Float32Array(analyser.fftSize);
   const frames = [];
   const channelPeaks = channels.map(() => 0);
+  const toneFrames = [0, 0];
   for (let frame = 0; frame < 5; frame++) {
     await pause(260);
     if (context.state !== "running") {
@@ -133,8 +134,21 @@ async function measure(analyser, channels, context) {
     frames.push(measureFrame(data, context.sampleRate));
     for (const [index, channel] of channels.entries()) {
       channel.getFloatTimeDomainData(data);
-      for (const sample of data) channelPeaks[index] = Math.max(channelPeaks[index], Math.abs(sample));
+      if (stereo) {
+        const { peak, tone } = measureFrame(data, context.sampleRate, (index + 1) * 1000);
+        channelPeaks[index] = Math.max(channelPeaks[index], peak);
+        if (tone) toneFrames[index]++;
+      } else {
+        for (const sample of data) channelPeaks[index] = Math.max(channelPeaks[index], Math.abs(sample));
+      }
     }
+  }
+  if (stereo) {
+    channelPeaks.forEach((peak, index) => {
+      write(`Channel ${index + 1}: ${index + 1} kHz ${toneFrames[index] >= 3 ? "DETECTED" : "not detected"} (${toneFrames[index]}/5 frames), peak ${peak.toFixed(4)} FS`);
+    });
+    write(toneFrames.every((count) => count >= 3) ? "Stereo test: both channels detected.\n" : "Stereo test: two independent channels not confirmed.\n");
+    return;
   }
   const detected = reportTone(frames);
   channelPeaks.forEach((peak, index) => {
@@ -216,8 +230,10 @@ async function runTest(recordOnly) {
       }
     }
     if (recordOnly && !systemInput) write("Recording path: exact ID, no discovery stream in this run.");
+    const stereo = /\busb mic scope stereo\b/i.test(usb?.label);
     const request = systemInput ? { audio: true } : {
-      audio: { ...(managedSession ? audio : {}), deviceId: { exact: usb.deviceId } },
+      audio: { ...(managedSession ? audio : {}), ...(stereo ? { channelCount: { ideal: 2 } } : {}),
+        deviceId: { exact: usb.deviceId } },
     };
     writeData(`\nCapture request for ${systemInput ? "system input" : usb.label}`, request);
     stream = await navigator.mediaDevices.getUserMedia(request);
@@ -246,11 +262,11 @@ async function runTest(recordOnly) {
       write(`Web Audio: ${context.state}, ${context.sampleRate} Hz\n`);
       write("Before switching AudioSession");
       await snapshot(track, usb.deviceId);
-      await measure(analyser, channels, context);
+      await measure(analyser, channels, context, stereo);
       write("After switching AudioSession: " + session("play-and-record"));
       await pause(450);
       await snapshot(track, usb.deviceId);
-      await measure(analyser, channels, context);
+      await measure(analyser, channels, context, stereo);
     }
   } catch (error) {
     write(`${error.name}: ${error.message}${error.constraint ? ` (${error.constraint})` : ""}`);
