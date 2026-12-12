@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>USB Mic Scope · Three stereo inputs</title>
+<style>
+  :root { color-scheme: dark; font: 1rem system-ui; }
+  body { max-width: 46rem; margin: 1rem auto; padding: 0 1rem; }
+  button { min-height: 44px; margin: 0.2rem; font: inherit; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<h1>Three stereo inputs</h1>
+<p>Connect USB Mic Scope 3x Stereo. Pair A sends 1/2 kHz, B sends 3/4 kHz, and C sends 5/6 kHz.</p>
+<button id="parallel" type="button">Test together</button>
+<button id="separate" type="button">Test one at a time</button>
+<button id="copy" type="button" disabled>Copy report</button>
+<pre id="report" aria-live="polite"></pre>
+<script>
+const report = document.querySelector("#report");
+const parallel = document.querySelector("#parallel");
+const separate = document.querySelector("#separate");
+const copy = document.querySelector("#copy");
+const media = navigator.mediaDevices;
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const write = (line) => { report.textContent += line + "\n"; };
+const audio = {
+  sampleRate: { ideal: 48000 }, channelCount: { ideal: 2 },
+  echoCancellation: false, noiseSuppression: false, autoGainControl: false,
+};
+let active;
+
+function session(type) {
+  if ("audioSession" in navigator) {
+    try { navigator.audioSession.type = type; } catch {}
+  }
+}
+
+function stop(stream) {
+  for (const track of stream.getTracks()) track.stop();
+  active?.streams.delete(stream);
+}
+
+function release() {
+  if (!active) return;
+  const { streams, context } = active;
+  active = undefined;
+  for (const stream of streams) stop(stream);
+  context?.close().catch(() => {});
+  session("playback");
+  session("auto");
+}
+
+async function open(run, device) {
+  const stream = await media.getUserMedia({ audio: device ? {
+    ...audio, deviceId: { exact: device.deviceId },
+  } : audio });
+  if (active !== run) {
+    stop(stream);
+    throw new Error("Test interrupted.");
+  }
+  run.streams.add(stream);
+  return stream;
+}
+
+const isPair = ({ kind, label, deviceId }) => kind === "audioinput" &&
+  /usb mic scope (?:pair|3x stereo)|cafe:40f7/i.test(label) &&
+  deviceId && deviceId !== "default" && deviceId !== "communications";
+
+async function inputs(run) {
+  let list = await media.enumerateDevices();
+  const visible = list.filter((device) => device.kind === "audioinput");
+  if (!list.some(isPair) && (!visible.length || visible.some((device) => !device.label))) {
+    const probe = await open(run);
+    try {
+      list = await media.enumerateDevices();
+    } finally {
+      stop(probe);
+    }
+  }
+  const microphones = list.filter((device) => device.kind === "audioinput");
+  for (const device of microphones) write(`Listed: ${device.label || "(hidden)"} · ${device.deviceId || "(no ID)"}`);
+  return [...new Map(microphones.filter(isPair).map((device) => [device.deviceId, device])).values()];
+}
+
+async function attach(run, device) {
+  const stream = await open(run, device);
+  const track = stream.getAudioTracks()[0];
+  const source = run.context.createMediaStreamSource(stream);
+  const splitter = run.context.createChannelSplitter(2);
+  source.connect(splitter);
+  const analysers = [0, 1].map((index) => {
+    const analyser = run.context.createAnalyser();
+    analyser.fftSize = 4096;
+    splitter.connect(analyser, index);
+    analyser.connect(run.silent);
+    return analyser;
+  });
+  return { device, stream, track, source, splitter, analysers };
+}
+
+function detach(input) {
+  stop(input.stream);
+  input.source.disconnect();
+  input.splitter.disconnect();
+  for (const analyser of input.analysers) analyser.disconnect();
+}
+
+function strongestTone(samples, rate) {
+  let power = 0;
+  for (const value of samples) power += value * value;
+  if (power < samples.length * 0.000001) return 0;
+  for (let tone = 1; tone <= 6; tone++) {
+    let real = 0;
+    let imaginary = 0;
+    const step = 2 * Math.PI * tone * 1000 / rate;
+    for (let i = 0; i < samples.length; i++) {
+      real += samples[i] * Math.cos(i * step);
+      imaginary += samples[i] * Math.sin(i * step);
+    }
+    if (2 * (real ** 2 + imaginary ** 2) > 0.75 * samples.length * power) return tone;
+  }
+  return 0;
+}
+
+async function measure(run, opened) {
+  const rate = run.context.sampleRate;
+  const samples = new Float32Array(Math.round(rate / 20));
+  const votes = opened.map(() => [new Uint8Array(7), new Uint8Array(7)]);
+  const peaks = opened.map(() => [0, 0]);
+  for (let frame = 0; frame < 5; frame++) {
+    await pause(180);
+    if (active !== run) throw new Error("Test interrupted.");
+    if (run.context.state !== "running") throw new Error(`Web Audio: ${run.context.state}`);
+    opened.forEach(({ track, analysers }, input) => {
+      if (track.readyState !== "live" || track.muted) return;
+      analysers.forEach((analyser, channel) => {
+        analyser.getFloatTimeDomainData(samples);
+        votes[input][channel][strongestTone(samples, rate)]++;
+        for (const sample of samples) peaks[input][channel] = Math.max(peaks[input][channel], Math.abs(sample));
+      });
+    });
+  }
+  return opened.map(({ device, track }, index) => {
+    const settings = track.getSettings();
+    const live = track.readyState === "live" && !track.muted;
+    const tones = votes[index].map((counts) => Math.max(0, counts.findIndex((count, tone) => tone > 0 && count >= 3)));
+    write(`\n${device.label}\nRequested ID: ${device.deviceId}\nTrack: ${track.label} · ${track.readyState} · muted: ${track.muted}`);
+    write("Settings: " + JSON.stringify(settings));
+    tones.forEach((tone, channel) => write(`Ch ${channel + 1}: ${tone ? tone + " kHz" : "no isolated test tone"}, peak ${peaks[index][channel].toFixed(4)} FS`));
+    return live && tones[0] % 2 === 1 && tones[1] === tones[0] + 1 ? tones[0] : 0;
+  });
+}
+
+async function test(together) {
+  parallel.disabled = separate.disabled = copy.disabled = true;
+  copy.textContent = "Copy report";
+  report.textContent = "";
+  const run = active = { streams: new Set() };
+  write(navigator.userAgent);
+  write(together ? "Mode: simultaneous capture" : "Mode: one input at a time");
+  try {
+    session("auto");
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    run.context = new Audio();
+    await run.context.resume();
+    run.silent = run.context.createGain();
+    run.silent.gain.value = 0;
+    run.silent.connect(run.context.destination);
+    const devices = await inputs(run);
+    write(`Unique matching inputs: ${devices.length}\nWeb Audio: ${run.context.sampleRate} Hz`);
+    const opened = [];
+    const detected = new Set();
+    for (const device of devices) {
+      if (active !== run) return;
+      try {
+        if (!together) session("auto");
+        const input = await attach(run, device);
+        if (together) {
+          opened.push(input);
+        } else {
+          try {
+            session("play-and-record");
+            await pause(450);
+            for (const pair of await measure(run, [input])) if (pair) detected.add(pair);
+          } finally {
+            detach(input);
+          }
+        }
+      } catch (error) {
+        write(`\n${device.label}: ${error.name}: ${error.message}`);
+      }
+    }
+    if (together && opened.length) {
+      session("play-and-record");
+      await pause(450);
+      for (const pair of await measure(run, opened)) if (pair) detected.add(pair);
+    }
+    write(`\nResult: ${detected.size}/3 distinct stereo pairs ${together ? "received together" : "received individually"}.`);
+  } catch (error) {
+    write(`\n${error.name}: ${error.message}`);
+  } finally {
+    release();
+    write("Capture stopped.");
+    parallel.disabled = separate.disabled = copy.disabled = false;
+  }
+}
+
+parallel.addEventListener("click", () => test(true));
+separate.addEventListener("click", () => test(false));
+copy.addEventListener("click", async () => {
+  await navigator.clipboard.writeText(report.textContent);
+  copy.textContent = "Copied";
+});
+window.addEventListener("pagehide", release);
+document.addEventListener("visibilitychange", () => { if (document.hidden) release(); });
+</script>
