@@ -6,8 +6,8 @@
   <meta name="color-scheme" content="dark">
   <title>USB Mic Scope</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="style.css?v=stereo">
-  <script src="app.js?v=stereo-colors" defer></script>
+  <link rel="stylesheet" href="style.css?v=6ch">
+  <script src="app.js?v=6ch" defer></script>
 </head>
 <body>
   <main>
@@ -21,6 +21,14 @@
     <section class="plot" aria-label="Oscilloscope">
       <canvas id="scope" role="img" aria-label="Live microphone waveform"></canvas>
       <button id="channel-2" aria-label="Plot channel 2" aria-pressed="false" type="button" hidden>Ch 2</button>
+      <select id="plot-channel" aria-label="Plot channel" hidden>
+        <option value="0">Ch 1</option>
+        <option value="1">Ch 2</option>
+        <option value="2">Ch 3</option>
+        <option value="3">Ch 4</option>
+        <option value="4">Ch 5</option>
+        <option value="5">Ch 6</option>
+      </select>
       <span id="trigger-state">—</span>
     </section>
 

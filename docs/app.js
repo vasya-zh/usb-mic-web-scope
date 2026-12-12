@@ -6,6 +6,7 @@ const pen = canvas.getContext("2d");
 const run = byId("run");
 const monitor = byId("monitor");
 const channel2 = byId("channel-2");
+const channelSelect = byId("plot-channel");
 const input = byId("device");
 const status = byId("status");
 const time = byId("time");
@@ -26,7 +27,9 @@ const audio = {
 const builtIn = /built[ -]?in|\binternal\b|^(?:apple )?(?:iphone|ipad|macbook)\b/i;
 const pico = /\busb mic scope\b/i;
 const stereoInput = /\busb mic scope stereo\b/i;
+const sixChannelInput = /\busb mic scope 6ch\b/i;
 const toneInput = /\busb mic scope\s+1\s*kHz\b/i;
+const channelColors = ["#ffe15a", "#ff7070", "#71dcff", "#cf9aff", "#94df7c", "#ffb56b"];
 // The ADC firmware maps half of its nominal 3.3 V reference to one PCM full scale.
 const adcVoltsPerFS = 3.3 / 2;
 const isUSB = (label) => pico.test(label) || /\busb\b/i.test(label);
@@ -98,7 +101,7 @@ function release(freeze = false) {
   old.source.disconnect();
   old.splitter.disconnect();
   old.analyser.disconnect();
-  old.secondAnalyser?.disconnect();
+  for (const analyser of old.extraAnalysers) analyser.disconnect();
   old.monitorOutput.disconnect();
   old.silentPlot?.disconnect();
   stopStream(old.stream);
@@ -111,8 +114,10 @@ function updateButton() {
   run.textContent = capture && context?.state === "running" ? "Stop" : samples && !wanted ? "Run" : "Start";
   monitor.disabled = !capture || context?.state !== "running";
   monitor.setAttribute("aria-pressed", String(capture?.monitoring === true));
-  channel2.hidden = !capture?.secondAnalyser;
-  channel2.setAttribute("aria-pressed", String(capture?.secondChannel === true));
+  channel2.hidden = capture?.extraAnalysers.length !== 1;
+  channel2.setAttribute("aria-pressed", String(capture?.plotIndex === 1));
+  channelSelect.hidden = capture?.extraAnalysers.length !== 5;
+  channelSelect.value = capture?.plotIndex ?? 0;
 }
 
 function prepareContext() {
@@ -196,7 +201,7 @@ function showTriggerLevel() {
 
 function setVoltageScale(device) {
   voltsPerFS = pico.test(device.label) && !toneInput.test(device.label) &&
-    !stereoInput.test(device.label) ? adcVoltsPerFS : 0;
+    !stereoInput.test(device.label) && !sixChannelInput.test(device.label) ? adcVoltsPerFS : 0;
   for (const option of scale.options) {
     option.textContent = voltsPerFS ? `${formatAmplitude(Number(option.value))}/div` : `${option.value} FS/div`;
   }
@@ -210,8 +215,8 @@ function trackMatches(track, device) {
 }
 
 async function startInput(device, probeStream) {
-  const stereo = stereoInput.test(device.label);
-  const stream = await openStream(device.deviceId, stereo ? 2 : 1);
+  const channelCount = sixChannelInput.test(device.label) ? 6 : stereoInput.test(device.label) ? 2 : 1;
+  const stream = await openStream(device.deviceId, channelCount);
   try {
     if (probeStream) stopStream(probeStream);
     if (!activePage || document.hidden || !wanted) return;
@@ -232,7 +237,7 @@ async function startInput(device, probeStream) {
     if (time.selectedOptions[0].disabled) {
       time.value = Array.from(time.options).filter((option) => !option.disabled).at(-1).value;
     }
-    const splitter = context.createChannelSplitter(2);
+    const splitter = context.createChannelSplitter(Math.max(2, channelCount));
     const monitorOutput = context.createGain();
     monitorOutput.gain.value = 0;
     monitorOutput.connect(context.destination);
@@ -252,21 +257,25 @@ async function startInput(device, probeStream) {
       source.connect(analyser).connect(silentPlot).connect(context.destination);
       splitter.connect(monitorOutput, 0);
     }
-    let secondAnalyser;
-    if (stereo) {
+    const extraAnalysers = [];
+    if (channelCount > 1) {
       silentPlot = context.createGain();
       silentPlot.gain.value = 0;
-      secondAnalyser = context.createAnalyser();
-      secondAnalyser.fftSize = analyser.fftSize;
-      splitter.connect(secondAnalyser, 1);
-      secondAnalyser.connect(silentPlot).connect(context.destination);
+      silentPlot.connect(context.destination);
+      for (let index = 1; index < channelCount; index++) {
+        const extra = context.createAnalyser();
+        extra.fftSize = analyser.fftSize;
+        splitter.connect(extra, index);
+        extra.connect(silentPlot);
+        extraAnalysers.push(extra);
+      }
     }
     clearMeasurements();
     setVoltageScale(device);
     capture = {
-      device, stream, track, source, splitter, analyser, secondAnalyser, monitorOutput, silentPlot,
+      device, stream, track, source, splitter, analyser, extraAnalysers, monitorOutput, silentPlot,
       monitoring: false,
-      secondChannel: false,
+      plotIndex: 0,
       buffer: new Float32Array(analyser.fftSize),
       description: captureDescription(device, track.getSettings(), firstChannel ? 1 : 0),
     };
@@ -427,13 +436,11 @@ function drawSoon() {
 function render(now) {
   frame = 0;
   if (capture && context.state === "running" && !capture.track.muted && activePage && !document.hidden) {
-    const analyser = capture.secondChannel ? capture.secondAnalyser : capture.analyser;
+    const analyser = capture.extraAnalysers[capture.plotIndex - 1] ?? capture.analyser;
     analyser.getFloatTimeDomainData(capture.buffer);
     samples = capture.buffer;
     sampleRate = context.sampleRate;
-    traceColor = capture.secondAnalyser
-      ? (capture.secondChannel ? "#ff7070" : "#ffe15a")
-      : "#62e5bc";
+    traceColor = capture.extraAnalysers.length ? channelColors[capture.plotIndex] : "#62e5bc";
     if (now - lastMeasurement >= 170) {
       lastMeasurement = now;
       measure(samples, sampleRate);
@@ -553,14 +560,20 @@ monitor.addEventListener("click", () => {
   updateButton();
 });
 
-channel2.addEventListener("click", () => {
-  if (!capture?.secondAnalyser) return;
-  capture.secondChannel = !capture.secondChannel;
+function selectPlotChannel(index) {
+  if (!capture || index < 0 || index > capture.extraAnalysers.length) return;
+  capture.plotIndex = index;
   capture.description = captureDescription(capture.device, capture.track.getSettings(),
-    capture.secondChannel ? 2 : 1);
+    index + 1);
   clearMeasurements();
   showCaptureState();
+}
+
+channel2.addEventListener("click", () => {
+  if (capture?.extraAnalysers.length === 1) selectPlotChannel(1 - capture.plotIndex);
 });
+
+channelSelect.addEventListener("change", () => selectPlotChannel(Number(channelSelect.value)));
 
 input.addEventListener("change", () => {
   manual = devices.find(({ deviceId }) => deviceId === input.value);

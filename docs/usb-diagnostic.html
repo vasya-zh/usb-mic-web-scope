@@ -23,7 +23,7 @@
   </select>
   <button id="record">Record without Web Audio</button>
   <button id="copy" disabled>Copy report</button>
-  <p>For the stereo test, use USB Mic Scope Stereo and choose Check USB Mic Scope by ID. Expect 1 kHz on channel 1 and 2 kHz on channel 2. No audio is saved.</p>
+  <p>For USB Mic Scope Stereo or USB Mic Scope 6ch, choose Check USB Mic Scope by ID. Each channel sends its number in kHz. No audio is saved.</p>
   <pre id="report" aria-live="polite"></pre>
 </main>
 <script>
@@ -119,22 +119,24 @@ function reportResult(detected) {
   write(`Pico signal: ${detected ? "1 kHz test tone present" : "unverified, no 1 kHz test tone found"}\n`);
 }
 
-async function measure(analyser, channels, context, stereo) {
+async function measure(analyser, channels, context, multiChannel) {
   const data = new Float32Array(analyser.fftSize);
   const frames = [];
   const channelPeaks = channels.map(() => 0);
-  const toneFrames = [0, 0];
+  const toneFrames = channels.map(() => 0);
   for (let frame = 0; frame < 5; frame++) {
     await pause(260);
     if (context.state !== "running") {
       write(`1 kHz tone: unavailable (Web Audio ${context.state})\n`);
       return;
     }
-    analyser.getFloatTimeDomainData(data);
-    frames.push(measureFrame(data, context.sampleRate));
+    if (!multiChannel) {
+      analyser.getFloatTimeDomainData(data);
+      frames.push(measureFrame(data, context.sampleRate));
+    }
     for (const [index, channel] of channels.entries()) {
       channel.getFloatTimeDomainData(data);
-      if (stereo) {
+      if (multiChannel) {
         const { peak, tone } = measureFrame(data, context.sampleRate, (index + 1) * 1000);
         channelPeaks[index] = Math.max(channelPeaks[index], peak);
         if (tone) toneFrames[index]++;
@@ -143,11 +145,16 @@ async function measure(analyser, channels, context, stereo) {
       }
     }
   }
-  if (stereo) {
+  if (multiChannel) {
     channelPeaks.forEach((peak, index) => {
       write(`Channel ${index + 1}: ${index + 1} kHz ${toneFrames[index] >= 3 ? "DETECTED" : "not detected"} (${toneFrames[index]}/5 frames), peak ${peak.toFixed(4)} FS`);
     });
-    write(toneFrames.every((count) => count >= 3) ? "Stereo test: both channels detected.\n" : "Stereo test: two independent channels not confirmed.\n");
+    const detected = toneFrames.filter((count) => count >= 3).length;
+    if (channels.length === 2) {
+      write(detected === 2 ? "Stereo test: both channels detected.\n" : "Stereo test: two independent channels not confirmed.\n");
+    } else {
+      write(`6-channel test: ${detected}/6 independent tones detected.\n`);
+    }
     return;
   }
   const detected = reportTone(frames);
@@ -230,9 +237,10 @@ async function runTest(recordOnly) {
       }
     }
     if (recordOnly && !systemInput) write("Recording path: exact ID, no discovery stream in this run.");
-    const stereo = /\busb mic scope stereo\b/i.test(usb?.label);
+    const channelCount = /\busb mic scope 6ch\b/i.test(usb?.label) ? 6 :
+      /\busb mic scope stereo\b/i.test(usb?.label) ? 2 : 1;
     const request = systemInput ? { audio: true } : {
-      audio: { ...(managedSession ? audio : {}), ...(stereo ? { channelCount: { ideal: 2 } } : {}),
+      audio: { ...(managedSession ? audio : {}), ...(channelCount > 1 ? { channelCount: { ideal: channelCount } } : {}),
         deviceId: { exact: usb.deviceId } },
     };
     writeData(`\nCapture request for ${systemInput ? "system input" : usb.label}`, request);
@@ -250,9 +258,10 @@ async function runTest(recordOnly) {
       const silent = context.createGain();
       silent.gain.value = 0;
       source.connect(analyser).connect(silent).connect(context.destination);
-      const splitter = context.createChannelSplitter(2);
+      const numOutputs = Math.max(2, channelCount);
+      const splitter = context.createChannelSplitter(numOutputs);
       source.connect(splitter);
-      const channels = [0, 1].map((index) => {
+      const channels = Array.from({ length: numOutputs }, (_, index) => {
         const channel = context.createAnalyser();
         channel.fftSize = analyser.fftSize;
         splitter.connect(channel, index);
@@ -262,11 +271,11 @@ async function runTest(recordOnly) {
       write(`Web Audio: ${context.state}, ${context.sampleRate} Hz\n`);
       write("Before switching AudioSession");
       await snapshot(track, usb.deviceId);
-      await measure(analyser, channels, context, stereo);
+      await measure(analyser, channels, context, channelCount > 1);
       write("After switching AudioSession: " + session("play-and-record"));
       await pause(450);
       await snapshot(track, usb.deviceId);
-      await measure(analyser, channels, context, stereo);
+      await measure(analyser, channels, context, channelCount > 1);
     }
   } catch (error) {
     write(`${error.name}: ${error.message}${error.constraint ? ` (${error.constraint})` : ""}`);
