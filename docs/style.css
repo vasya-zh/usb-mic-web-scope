@@ -27,12 +27,20 @@ main {
 
 header {
   display: grid;
-  grid-template-columns: auto auto minmax(0, 1fr);
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
   gap: 0.4rem 0.65rem;
 }
 
 #run { min-width: 5rem; border-color: var(--trace); color: var(--trace); }
 #device { width: 100%; }
+#build-info {
+  grid-area: 1 / 4;
+  justify-self: end;
+  align-self: start;
+  color: var(--muted);
+  font: 0.6875rem ui-monospace, monospace;
+  white-space: nowrap;
+}
 #status {
   grid-column: 1 / -1;
   margin: 0;
@@ -124,15 +132,20 @@ canvas { position: absolute; width: 100%; height: 100%; display: block; }
 .trigger output { color: #f0bf75; font-variant-numeric: tabular-nums; }
 .trigger input { width: 100%; height: 44px; margin: 0; accent-color: #f0bf75; }
 
+@media (max-width: 30rem) {
+  #device { grid-column: 1 / -1; }
+}
+
 @media (orientation: landscape) and (min-width: 34rem) {
   main {
     grid-template-columns: minmax(0, 1fr) minmax(13rem, 16rem);
     grid-template-rows: auto minmax(calc(10rem + 2px), 1fr) auto;
     row-gap: 0.45rem;
   }
-  header { grid-column: 1 / -1; grid-template-columns: auto auto minmax(0, max-content) minmax(0, 1fr); align-items: center; }
+  header { grid-column: 1 / -1; grid-template-columns: auto auto minmax(0, max-content) minmax(0, 1fr) auto; align-items: center; }
   #device { max-width: 14rem; }
-  #status { grid-column: 4; }
+  #build-info { grid-area: 1 / 5; }
+  #status { grid-area: 1 / 4; }
   .plot { grid-column: 1; grid-row: 2; }
   .metrics { grid-column: 1; grid-row: 3; }
   .metrics div { padding-block: 0.3rem; line-height: 1.15; }
