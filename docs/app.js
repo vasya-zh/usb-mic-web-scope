@@ -27,7 +27,8 @@ const audio = {
 
 const builtIn = /built[ -]?in|\binternal\b|^(?:apple )?(?:iphone|ipad|macbook)\b/i;
 const pico = /\busb mic scope\b/i;
-const stereoInput = /\busb mic scope stereo\b/i;
+const stereoToneInput = /\busb mic scope stereo\b/i;
+const stereoAdcInput = /\busb mic scope adc 2ch\b/i;
 const sixChannelInput = /\busb mic scope 6ch\b/i;
 const toneInput = /\busb mic scope\s+1\s*kHz\b/i;
 const channelColors = ["#ffe15a", "#ff7070", "#71dcff", "#cf9aff", "#94df7c", "#ffb56b"];
@@ -205,7 +206,7 @@ function showTriggerLevel() {
 
 function setVoltageScale(device) {
   voltsPerFS = pico.test(device.label) && !toneInput.test(device.label) &&
-    !stereoInput.test(device.label) && !sixChannelInput.test(device.label) ? adcVoltsPerFS : 0;
+    !stereoToneInput.test(device.label) && !sixChannelInput.test(device.label) ? adcVoltsPerFS : 0;
   for (const option of scale.options) {
     option.textContent = voltsPerFS ? `${formatAmplitude(Number(option.value))}/div` : `${option.value} FS/div`;
   }
@@ -219,7 +220,8 @@ function trackMatches(track, device) {
 }
 
 async function startInput(device, probeStream) {
-  const channelCount = sixChannelInput.test(device.label) ? 6 : stereoInput.test(device.label) ? 2 : 1;
+  const stereo = stereoToneInput.test(device.label) || stereoAdcInput.test(device.label);
+  const channelCount = sixChannelInput.test(device.label) ? 6 : stereo ? 2 : 1;
   const stream = await openStream(device.deviceId, channelCount);
   try {
     if (probeStream) stopStream(probeStream);

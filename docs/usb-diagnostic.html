@@ -24,6 +24,7 @@
   <button id="record">Record without Web Audio</button>
   <button id="copy" disabled>Copy report</button>
   <p>For USB Mic Scope Stereo or USB Mic Scope 6ch, choose Check USB Mic Scope by ID. Each channel sends its number in kHz. No audio is saved.</p>
+  <p>With USB Mic Scope ADC 2ch, the same button measures an external 1 kHz signal on both ADC inputs.</p>
   <pre id="report" aria-live="polite"></pre>
 </main>
 <script>
@@ -90,6 +91,7 @@ async function snapshot(track, requestedId) {
 const isPico = ({ label, deviceId }) =>
   /\busb mic scope\b/i.test(label) &&
   deviceId && deviceId !== "default" && deviceId !== "communications";
+const isAdcStereo = (label) => /\busb mic scope adc 2ch\b/i.test(label);
 
 function measureFrame(data, sampleRate, frequency = 1000) {
   const step = 2 * Math.PI * frequency / sampleRate;
@@ -103,7 +105,63 @@ function measureFrame(data, sampleRate, frequency = 1000) {
     imaginary += sample * Math.sin(i * step);
   }
   const tone = power > data.length * 0.000001 && 2 * (real ** 2 + imaginary ** 2) > 0.7 * data.length * power;
-  return { tone, peak };
+  return { tone, peak, real, imaginary };
+}
+
+async function measureAdc(source, context) {
+  await context.audioWorklet.addModule("adc-pair.js?v=1");
+  const sampler = new AudioWorkletNode(context, "adc-pair", {
+    channelInterpretation: "discrete", outputChannelCount: [1],
+  });
+  let timeout;
+  try {
+    const { channels, channelCount } = await new Promise((resolve, reject) => {
+      sampler.port.onmessage = ({ data }) => resolve(data);
+      sampler.onprocessorerror = () => reject(new Error("ADC measurement processor failed."));
+      timeout = setTimeout(() => reject(new Error("No ADC samples arrived.")), 3000);
+      source.connect(sampler).connect(context.destination);
+    });
+    if (!channels) {
+      write(`Stereo unavailable. Web Audio received ${channelCount} channel(s).`);
+      return;
+    }
+    const length = channels[0].length / 5;
+    const frames = channels.map((data) => Array.from({ length: 5 }, (_, i) =>
+      measureFrame(data.subarray(i * length, (i + 1) * length), context.sampleRate)));
+    const levels = frames.map((channel) => {
+      const meanSquare = channel.reduce((sum, { real, imaginary }) => sum + real ** 2 + imaginary ** 2, 0) / channel.length;
+      return 2 * Math.sqrt(meanSquare) / length;
+    });
+    levels.forEach((value, index) => {
+      const peak = Math.max(...frames[index].map((frame) => frame.peak));
+      write(`Ch ${index + 1} (GPIO${26 + index}): 1 kHz ${(3300 * value).toFixed(3)} mVpp (nominal), PCM peak ${peak.toFixed(5)} FS`);
+    });
+    if (Math.max(...levels) >= 0.001 && Math.min(...levels) > 0) {
+      write(`1 kHz level Ch 2 / Ch 1: ${(20 * Math.log10(levels[1] / levels[0])).toFixed(2)} dB`);
+    }
+    let crossReal = 0, crossImaginary = 0, weight = 0, valid = 0;
+    for (let index = 0; index < frames[0].length; index++) {
+      const a = frames[0][index], b = frames[1][index];
+      if (!a.tone || !b.tone || a.peak >= 0.999 || b.peak >= 0.999) continue;
+      const real = a.real * b.real + a.imaginary * b.imaginary;
+      const imaginary = a.imaginary * b.real - a.real * b.imaginary;
+      crossReal += real;
+      crossImaginary += imaginary;
+      weight += Math.hypot(real, imaginary);
+      valid++;
+    }
+    if (valid < 3 || Math.hypot(crossReal, crossImaginary) < 0.98 * weight) {
+      write("Phase unavailable. Use a clean, unclipped 1 kHz tone on both inputs.");
+    } else {
+      const degrees = 180 * Math.atan2(crossImaginary, crossReal) / Math.PI;
+      write(`1 kHz phase Ch 2 − Ch 1: ${degrees.toFixed(3)}° (Ch 2 leads if positive), equivalent to ${(degrees / 0.36).toFixed(3)} µs`);
+    }
+  } finally {
+    clearTimeout(timeout);
+    source.disconnect(sampler);
+    sampler.disconnect();
+    sampler.port.close();
+  }
 }
 
 function reportTone(frames) {
@@ -237,8 +295,9 @@ async function runTest(recordOnly) {
       }
     }
     if (recordOnly && !systemInput) write("Recording path: exact ID, no discovery stream in this run.");
+    const adcStereo = isAdcStereo(usb?.label);
     const channelCount = /\busb mic scope 6ch\b/i.test(usb?.label) ? 6 :
-      /\busb mic scope stereo\b/i.test(usb?.label) ? 2 : 1;
+      adcStereo || /\busb mic scope stereo\b/i.test(usb?.label) ? 2 : 1;
     const request = systemInput ? { audio: true } : {
       audio: { ...(managedSession ? audio : {}), ...(channelCount > 1 ? { channelCount: { ideal: channelCount } } : {}),
         deviceId: { exact: usb.deviceId } },
@@ -251,6 +310,20 @@ async function runTest(recordOnly) {
       await snapshot(track, usb?.deviceId);
       write("MediaRecorder: recording without Web Audio…");
       recording = await recordSample(stream);
+    } else if (adcStereo) {
+      write("After switching AudioSession: " + session("play-and-record"));
+      await pause(450);
+      await snapshot(track, usb.deviceId);
+      write(`Web Audio: ${context.state}, ${context.sampleRate} Hz`);
+      const settings = track.getSettings();
+      if ((settings.deviceId && settings.deviceId !== usb.deviceId) ||
+          /^(?:apple )?(?:iphone|ipad) microphone\b/i.test(track.label)) {
+        write("ADC measurement unavailable. Browser did not route the selected USB input.");
+      } else if (settings.channelCount === 1) {
+        write("Stereo unavailable. The browser reported mono capture.");
+      } else {
+        await measureAdc(context.createMediaStreamSource(stream), context);
+      }
     } else {
       const source = context.createMediaStreamSource(stream);
       const analyser = context.createAnalyser();
