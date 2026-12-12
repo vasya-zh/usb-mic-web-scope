@@ -65,10 +65,25 @@ button[aria-pressed="true"] { border-color: var(--trace); color: var(--trace); }
 }
 
 canvas { position: absolute; width: 100%; height: 100%; display: block; }
-#stereo-channels, #plot-channel { position: absolute; top: 0.5rem; left: 0.5rem; }
+.plot-tools, #plot-channel { position: absolute; top: 0.5rem; left: 0.5rem; }
+.plot-tools { right: 5.25rem; display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; pointer-events: none; }
+.plot-tools > * { pointer-events: auto; }
 #stereo-channels { display: flex; gap: 0.35rem; }
 #channel-1 { --trace: #ffe15a; }
 #channel-2 { --trace: #ff7070; }
+#ch2-offset-control {
+  width: 8rem;
+  max-width: 100%;
+  padding: 0.2rem 0.35rem 0;
+  border: 1px solid var(--border);
+  border-radius: 0.45rem;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+#ch2-offset-control span { display: flex; justify-content: space-between; gap: 0.25rem; }
+#ch2-offset-value { color: #ff7070; font-variant-numeric: tabular-nums; }
+#ch2-offset { display: block; width: 100%; height: 28px; margin: 0; accent-color: #ff7070; }
 #trigger-state {
   position: absolute;
   right: 0.5rem;

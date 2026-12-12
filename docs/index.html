@@ -6,8 +6,8 @@
   <meta name="color-scheme" content="dark">
   <title>USB Mic Scope</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="style.css?v=stereo-controls">
-  <script src="app.js?v=adc-stereo" defer></script>
+  <link rel="stylesheet" href="style.css?v=ch2-offset">
+  <script src="app.js?v=ch2-offset" defer></script>
 </head>
 <body>
   <main>
@@ -20,9 +20,15 @@
 
     <section class="plot" aria-label="Oscilloscope">
       <canvas id="scope" role="img" aria-label="Live microphone waveform"></canvas>
-      <div id="stereo-channels" role="group" aria-label="Stereo channels" hidden>
-        <button id="channel-1" aria-pressed="false" type="button">Ch 1</button>
-        <button id="channel-2" aria-pressed="false" type="button">Ch 2</button>
+      <div class="plot-tools">
+        <div id="stereo-channels" role="group" aria-label="Stereo channels" hidden>
+          <button id="channel-1" aria-pressed="false" type="button">Ch 1</button>
+          <button id="channel-2" aria-pressed="false" type="button">Ch 2</button>
+        </div>
+        <label id="ch2-offset-control" for="ch2-offset" hidden>
+          <span>Ch 2 offset <output id="ch2-offset-value" for="ch2-offset">0 div</output></span>
+          <input id="ch2-offset" type="range" min="-3" max="3" step="0.25" value="0" aria-valuetext="0 divisions">
+        </label>
       </div>
       <select id="plot-channel" aria-label="Plot channel" hidden>
         <option value="0">Ch 1</option>

@@ -7,6 +7,9 @@ const run = byId("run");
 const monitor = byId("monitor");
 const stereoChannels = byId("stereo-channels");
 const channelButtons = [byId("channel-1"), byId("channel-2")];
+const offsetControl = byId("ch2-offset-control");
+const ch2Offset = byId("ch2-offset");
+const offsetValue = byId("ch2-offset-value");
 const channelSelect = byId("plot-channel");
 const input = byId("device");
 const status = byId("status");
@@ -54,6 +57,9 @@ let voltsPerFS = 0;
 let autoScale = false;
 let lastMeasurement = -Infinity;
 let frame = 0;
+const retryableInputErrors = new Set(["NotReadableError", "AbortError", "NotFoundError"]);
+const captureWanted = () => activePage && !document.hidden && wanted;
+const waitForRoute = () => new Promise((resolve) => setTimeout(resolve, 350));
 
 function setSession(type) {
   try {
@@ -118,6 +124,7 @@ function updateButton() {
   monitor.disabled = !capture || context?.state !== "running";
   monitor.setAttribute("aria-pressed", String(capture?.monitoring === true));
   stereoChannels.hidden = !capture?.stereoGains.length;
+  offsetControl.hidden = !capture?.stereoGains.length && !traces.some(({ movable }) => movable);
   channelButtons.forEach((button, index) => {
     button.setAttribute("aria-pressed", String(capture?.visibleChannels[index] === true));
   });
@@ -225,11 +232,15 @@ async function startInput(device, probeStream) {
   const stream = await openStream(device.deviceId, channelCount);
   try {
     if (probeStream) stopStream(probeStream);
-    if (!activePage || document.hidden || !wanted) return;
+    if (!captureWanted()) return;
     setSession("play-and-record");
     const track = stream.getAudioTracks()[0];
+    if (navigator.audioSession && track?.readyState === "live" && !trackMatches(track, device)) {
+      await waitForRoute();
+      if (!captureWanted()) return;
+    }
     if (!track || track.readyState !== "live" || !trackMatches(track, device)) {
-      throw new Error("The browser did not open the selected USB input.");
+      throw new DOMException("The browser did not open the selected USB input.", "NotReadableError");
     }
 
     prepareContext();
@@ -370,7 +381,7 @@ async function refreshInputs({ probe = false, retry = false } = {}) {
       devices = await listInputs();
       device = chooseDevice();
       if (!device && navigator.audioSession) {
-        await new Promise((resolve) => setTimeout(resolve, 350));
+        await waitForRoute();
         if (!activePage || document.hidden || !wanted) return;
         devices = await listInputs();
         device = chooseDevice();
@@ -378,7 +389,21 @@ async function refreshInputs({ probe = false, retry = false } = {}) {
     }
     if (!activePage || document.hidden || !wanted) return;
     if (device) {
-      await startInput(device, probeStream);
+      try {
+        await startInput(device, probeStream);
+      } catch (error) {
+        if (!navigator.audioSession || !retryableInputErrors.has(error.name) || !captureWanted()) throw error;
+        if (probeStream?.active) stopStream(probeStream);
+        status.textContent = "Retrying USB input…";
+        await waitForRoute();
+        const current = await listInputs().catch(() => []);
+        if (!captureWanted()) return;
+        if (current.length) devices = current;
+        const sameLabel = current.filter(({ label }) => label === device.label);
+        const sameId = current.find(({ deviceId }) => deviceId === device.deviceId);
+        device = sameId || (sameLabel.length === 1 ? sameLabel[0] : device);
+        await startInput(device);
+      }
       permission = "granted";
     } else {
       status.textContent = devices.some(selectable) ? "Select the USB microphone." :
@@ -389,7 +414,7 @@ async function refreshInputs({ probe = false, retry = false } = {}) {
     const blocked = error.name === "NotAllowedError" || error.name === "SecurityError";
     failure = { deviceId: blocked ? undefined : device?.deviceId };
     status.textContent = blocked ? "Microphone access blocked. Allow it in site settings, then tap Start." :
-      `${error.message || "Unable to open the USB microphone."} Check the connection or choose an input.`;
+      `${error.name}: ${error.message || "Unable to open the USB microphone."} Check the connection or choose an input.`;
   } finally {
     if (probeStream?.active) stopStream(probeStream);
     probeStream = undefined;
@@ -484,7 +509,7 @@ function render(now) {
         if (!capture.visibleChannels[index]) return [];
         const data = index === 0 ? capture.buffer : capture.rightBuffer;
         analyser.getFloatTimeDomainData(data);
-        return [{ data, color: channelColors[index] }];
+        return [{ data, color: channelColors[index], movable: index === 1 }];
       });
     } else {
       const analyser = capture.extraAnalysers[capture.plotIndex - 1] ?? capture.analyser;
@@ -528,8 +553,10 @@ function render(now) {
   pen.stroke();
 
   const y = (value) => height * (0.5 - value / (8 * Number(scale.value)));
+  const offsetPixels = Number(ch2Offset.value) * height / 8;
+  const shiftedY = (value) => y(value) - offsetPixels;
   const threshold = Number(level.value);
-  const triggerY = y(threshold);
+  const triggerY = (traces[0]?.movable ? shiftedY : y)(threshold);
   pen.strokeStyle = "#f0bf75";
   pen.setLineDash([5, 5]);
   pen.beginPath();
@@ -565,7 +592,9 @@ function render(now) {
   const label = triggered ? "Triggered" : "Free run";
   if (triggerState.textContent !== label) triggerState.textContent = label;
 
-  for (const { data, color } of traces) drawTrace(data, color, start, span, y, width);
+  for (const { data, color, movable } of traces) {
+    drawTrace(data, color, start, span, movable ? shiftedY : y, width);
+  }
 }
 
 function drawTrace(samples, color, start, span, y, width) {
@@ -655,6 +684,12 @@ scale.addEventListener("change", () => {
 });
 level.addEventListener("input", () => {
   showTriggerLevel();
+  drawSoon();
+});
+ch2Offset.addEventListener("input", () => {
+  const divisions = Number(ch2Offset.value);
+  offsetValue.textContent = `${divisions > 0 ? "+" : ""}${divisions} div`;
+  ch2Offset.setAttribute("aria-valuetext", `${divisions} divisions`);
   drawSoon();
 });
 auto.addEventListener("click", () => {
