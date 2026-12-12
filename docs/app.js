@@ -45,6 +45,7 @@ let probeStream;
 let context;
 let samples;
 let sampleRate;
+let traceColor;
 let voltsPerFS = 0;
 let autoScale = false;
 let lastMeasurement = -Infinity;
@@ -430,6 +431,9 @@ function render(now) {
     analyser.getFloatTimeDomainData(capture.buffer);
     samples = capture.buffer;
     sampleRate = context.sampleRate;
+    traceColor = capture.secondAnalyser
+      ? (capture.secondChannel ? "#ff7070" : "#ffe15a")
+      : "#62e5bc";
     if (now - lastMeasurement >= 170) {
       lastMeasurement = now;
       measure(samples, sampleRate);
@@ -506,7 +510,7 @@ function render(now) {
     const i = Math.floor(index);
     return samples[i] + (samples[Math.min(i + 1, samples.length - 1)] - samples[i]) * (index - i);
   };
-  pen.strokeStyle = "#62e5bc";
+  pen.strokeStyle = traceColor;
   pen.lineWidth = 1.5;
   pen.beginPath();
   pen.moveTo(0, y(read(start)));
