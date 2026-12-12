@@ -65,7 +65,10 @@ button[aria-pressed="true"] { border-color: var(--trace); color: var(--trace); }
 }
 
 canvas { position: absolute; width: 100%; height: 100%; display: block; }
-#channel-2, #plot-channel { position: absolute; top: 0.5rem; left: 0.5rem; }
+#stereo-channels, #plot-channel { position: absolute; top: 0.5rem; left: 0.5rem; }
+#stereo-channels { display: flex; gap: 0.35rem; }
+#channel-1 { --trace: #ffe15a; }
+#channel-2 { --trace: #ff7070; }
 #trigger-state {
   position: absolute;
   right: 0.5rem;
@@ -91,6 +94,7 @@ canvas { position: absolute; width: 100%; height: 100%; display: block; }
 .metrics div + div { border-left: 1px solid var(--border); }
 .metrics dt, .controls label { color: var(--muted); font-size: 0.75rem; }
 .metrics dd { margin: 0.15rem 0 0; font-size: 0.85rem; font-variant-numeric: tabular-nums; }
+.channel-reading { display: block; }
 
 .controls {
   display: grid;
@@ -108,13 +112,15 @@ canvas { position: absolute; width: 100%; height: 100%; display: block; }
 @media (orientation: landscape) and (min-width: 34rem) {
   main {
     grid-template-columns: minmax(0, 1fr) minmax(13rem, 16rem);
-    grid-template-rows: auto minmax(10rem, 1fr) auto;
+    grid-template-rows: auto minmax(calc(10rem + 2px), 1fr) auto;
+    row-gap: 0.45rem;
   }
   header { grid-column: 1 / -1; grid-template-columns: auto auto minmax(0, max-content) minmax(0, 1fr); align-items: center; }
   #device { max-width: 14rem; }
   #status { grid-column: 4; }
   .plot { grid-column: 1; grid-row: 2; }
   .metrics { grid-column: 1; grid-row: 3; }
+  .metrics div { padding-block: 0.3rem; line-height: 1.15; }
   .controls { grid-column: 2; grid-row: 2 / span 2; align-content: start; }
   .controls label, .controls button { grid-column: 1 / -1; }
 }

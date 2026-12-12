@@ -6,21 +6,24 @@
   <meta name="color-scheme" content="dark">
   <title>USB Mic Scope</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="style.css?v=6ch">
-  <script src="app.js?v=6ch" defer></script>
+  <link rel="stylesheet" href="style.css?v=stereo-controls">
+  <script src="app.js?v=stereo-controls" defer></script>
 </head>
 <body>
   <main>
     <header>
       <button id="run" type="button" disabled>Start</button>
-      <button id="monitor" type="button" aria-label="Monitor channel 1" aria-pressed="false" disabled>Monitor</button>
+      <button id="monitor" type="button" aria-pressed="false" disabled>Monitor</button>
       <select id="device" aria-label="Audio input" hidden></select>
       <p id="status" role="status">Checking audio inputs…</p>
     </header>
 
     <section class="plot" aria-label="Oscilloscope">
       <canvas id="scope" role="img" aria-label="Live microphone waveform"></canvas>
-      <button id="channel-2" aria-label="Plot channel 2" aria-pressed="false" type="button" hidden>Ch 2</button>
+      <div id="stereo-channels" role="group" aria-label="Stereo channels" hidden>
+        <button id="channel-1" aria-pressed="false" type="button">Ch 1</button>
+        <button id="channel-2" aria-pressed="false" type="button">Ch 2</button>
+      </div>
       <select id="plot-channel" aria-label="Plot channel" hidden>
         <option value="0">Ch 1</option>
         <option value="1">Ch 2</option>

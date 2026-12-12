@@ -5,7 +5,8 @@ const canvas = byId("scope");
 const pen = canvas.getContext("2d");
 const run = byId("run");
 const monitor = byId("monitor");
-const channel2 = byId("channel-2");
+const stereoChannels = byId("stereo-channels");
+const channelButtons = [byId("channel-1"), byId("channel-2")];
 const channelSelect = byId("plot-channel");
 const input = byId("device");
 const status = byId("status");
@@ -46,9 +47,8 @@ let failure;
 let capture;
 let probeStream;
 let context;
-let samples;
+let traces = [];
 let sampleRate;
-let traceColor;
 let voltsPerFS = 0;
 let autoScale = false;
 let lastMeasurement = -Infinity;
@@ -87,7 +87,7 @@ async function closeContext() {
 }
 
 function clearMeasurements() {
-  samples = undefined;
+  traces = [];
   sampleRate = undefined;
   lastMeasurement = -Infinity;
   for (const id of ["rate", "peak", "rms", "frequency"]) byId(id).textContent = "—";
@@ -103,6 +103,8 @@ function release(freeze = false) {
   old.analyser.disconnect();
   for (const analyser of old.extraAnalysers) analyser.disconnect();
   old.monitorOutput.disconnect();
+  for (const gain of old.stereoGains) gain.disconnect();
+  old.stereoOutput?.disconnect();
   old.silentPlot?.disconnect();
   stopStream(old.stream);
   resetSession();
@@ -111,11 +113,13 @@ function release(freeze = false) {
 
 function updateButton() {
   run.disabled = busy || !media?.getUserMedia || !AudioContext;
-  run.textContent = capture && context?.state === "running" ? "Stop" : samples && !wanted ? "Run" : "Start";
+  run.textContent = capture && context?.state === "running" ? "Stop" : traces.length && !wanted ? "Run" : "Start";
   monitor.disabled = !capture || context?.state !== "running";
   monitor.setAttribute("aria-pressed", String(capture?.monitoring === true));
-  channel2.hidden = capture?.extraAnalysers.length !== 1;
-  channel2.setAttribute("aria-pressed", String(capture?.plotIndex === 1));
+  stereoChannels.hidden = !capture?.stereoGains.length;
+  channelButtons.forEach((button, index) => {
+    button.setAttribute("aria-pressed", String(capture?.visibleChannels[index] === true));
+  });
   channelSelect.hidden = capture?.extraAnalysers.length !== 5;
   channelSelect.value = capture?.plotIndex ?? 0;
 }
@@ -181,7 +185,7 @@ function captureDescription(device, settings, plotChannel) {
   ].map(([label, value]) => `${label} ${value === undefined ? "?" : value ? "on" : "off"}`);
   const rate = settings.sampleRate ? `${settings.sampleRate / 1000} kHz` : "rate unknown";
   const channels = settings.channelCount ? `${settings.channelCount} ch` : "channels unknown";
-  const channelSource = plotChannel ? ` · Plot: Ch ${plotChannel}` : "";
+  const channelSource = plotChannel ? ` · Plot: ${plotChannel}` : "";
   const voltage = voltsPerFS ? " · ADC 3.3 V nominal" : "";
   return `${device.label || "Selected input"} · Capture ${rate}, ${channels}${channelSource} · ${processing.join(" · ")}${voltage}`;
 }
@@ -248,7 +252,7 @@ async function startInput(device, probeStream) {
     if (firstChannel) {
       // Take channel 1 directly to avoid attenuation from downmixing.
       splitter.connect(analyser, 0);
-      analyser.connect(monitorOutput);
+      if (channelCount !== 2) analyser.connect(monitorOutput);
     } else {
       analyser.channelCount = 1;
       analyser.channelCountMode = "explicit";
@@ -259,25 +263,41 @@ async function startInput(device, probeStream) {
     }
     const extraAnalysers = [];
     if (channelCount > 1) {
-      silentPlot = context.createGain();
-      silentPlot.gain.value = 0;
-      silentPlot.connect(context.destination);
       for (let index = 1; index < channelCount; index++) {
         const extra = context.createAnalyser();
         extra.fftSize = analyser.fftSize;
         splitter.connect(extra, index);
-        extra.connect(silentPlot);
         extraAnalysers.push(extra);
       }
+    }
+    let stereoOutput;
+    const stereoGains = [];
+    if (channelCount === 2) {
+      stereoOutput = context.createChannelMerger(2);
+      stereoOutput.connect(monitorOutput);
+      [analyser, extraAnalysers[0]].forEach((channel, index) => {
+        const gain = context.createGain();
+        channel.connect(gain).connect(stereoOutput, 0, index);
+        stereoGains.push(gain);
+      });
+    } else if (extraAnalysers.length) {
+      silentPlot = context.createGain();
+      silentPlot.gain.value = 0;
+      silentPlot.connect(context.destination);
+      for (const extra of extraAnalysers) extra.connect(silentPlot);
     }
     clearMeasurements();
     setVoltageScale(device);
     capture = {
       device, stream, track, source, splitter, analyser, extraAnalysers, monitorOutput, silentPlot,
+      stereoOutput, stereoGains,
+      visibleChannels: [true, true],
       monitoring: false,
       plotIndex: 0,
       buffer: new Float32Array(analyser.fftSize),
-      description: captureDescription(device, track.getSettings(), firstChannel ? 1 : 0),
+      rightBuffer: stereoOutput ? new Float32Array(analyser.fftSize) : undefined,
+      description: captureDescription(device, track.getSettings(),
+        stereoOutput ? "Ch 1 + Ch 2" : firstChannel ? "Ch 1" : ""),
     };
     track.addEventListener("ended", () => {
       if (capture?.track === track) {
@@ -418,12 +438,33 @@ function measure(data, rate) {
     }
   }
   const frequency = periods >= 2 && longest <= shortest * 1.3 ? rate * periods / (last - first) : 0;
-  byId("rate").textContent = `${rate / 1000} kHz`;
-  byId("peak").textContent = formatAmplitude(peak);
-  byId("rms").textContent = formatAmplitude(Math.sqrt(sum / data.length));
-  byId("frequency").textContent = frequency ? `${frequency.toFixed(frequency < 100 ? 1 : 0)} Hz` : "—";
+  return { min, max, peak, rms: Math.sqrt(sum / data.length), frequency };
+}
+
+function showMeasurements() {
+  const readings = traces.map(({ data }) => measure(data, sampleRate));
+  byId("rate").textContent = `${sampleRate / 1000} kHz`;
+  for (const [id, format] of [
+    ["peak", formatAmplitude],
+    ["rms", formatAmplitude],
+    ["frequency", (hz) => hz ? `${hz.toFixed(hz < 100 ? 1 : 0)} Hz` : "—"],
+  ]) {
+    const field = byId(id);
+    if (readings.length === 1) {
+      field.textContent = format(readings[0][id]);
+    } else {
+      field.replaceChildren(...readings.map((reading, index) => {
+        const value = document.createElement("span");
+        value.className = "channel-reading";
+        value.style.color = traces[index].color;
+        value.setAttribute("aria-label", `Channel ${index + 1}: ${format(reading[id])}`);
+        value.textContent = format(reading[id]);
+        return value;
+      }));
+    }
+  }
   if (autoScale) {
-    const target = Math.max(Math.abs(min), Math.abs(max)) / 3.2;
+    const target = Math.max(...readings.map(({ min, max }) => Math.max(Math.abs(min), Math.abs(max)))) / 3.2;
     const option = Array.from(scale.options).find(({ value }) => Number(value) >= target);
     scale.value = (option || scale.options[scale.length - 1]).value;
   }
@@ -436,16 +477,24 @@ function drawSoon() {
 function render(now) {
   frame = 0;
   if (capture && context.state === "running" && !capture.track.muted && activePage && !document.hidden) {
-    const analyser = capture.extraAnalysers[capture.plotIndex - 1] ?? capture.analyser;
-    analyser.getFloatTimeDomainData(capture.buffer);
-    samples = capture.buffer;
-    sampleRate = context.sampleRate;
-    traceColor = capture.extraAnalysers.length ? channelColors[capture.plotIndex] : "#62e5bc";
-    if (now - lastMeasurement >= 170) {
-      lastMeasurement = now;
-      measure(samples, sampleRate);
+    if (capture.stereoGains.length) {
+      traces = [capture.analyser, capture.extraAnalysers[0]].flatMap((analyser, index) => {
+        if (!capture.visibleChannels[index]) return [];
+        const data = index === 0 ? capture.buffer : capture.rightBuffer;
+        analyser.getFloatTimeDomainData(data);
+        return [{ data, color: channelColors[index] }];
+      });
+    } else {
+      const analyser = capture.extraAnalysers[capture.plotIndex - 1] ?? capture.analyser;
+      analyser.getFloatTimeDomainData(capture.buffer);
+      traces = [{ data: capture.buffer, color: capture.extraAnalysers.length ? channelColors[capture.plotIndex] : "#62e5bc" }];
     }
-    drawSoon();
+    sampleRate = context.sampleRate;
+    if (traces.length && now - lastMeasurement >= 170) {
+      lastMeasurement = now;
+      showMeasurements();
+    }
+    if (traces.length) drawSoon();
   }
 
   const width = canvas.clientWidth;
@@ -487,10 +536,11 @@ function render(now) {
   pen.stroke();
   pen.setLineDash([]);
 
-  if (!samples) {
+  if (!traces.length) {
     if (triggerState.textContent !== "—") triggerState.textContent = "—";
     return;
   }
+  const { data: samples } = traces[0];
   const span = Math.min(samples.length - 2, sampleRate * Number(time.value) / 100);
   const pre = span * 0.2;
   let start = samples.length - 1 - span;
@@ -513,11 +563,15 @@ function render(now) {
   const label = triggered ? "Triggered" : "Free run";
   if (triggerState.textContent !== label) triggerState.textContent = label;
 
+  for (const { data, color } of traces) drawTrace(data, color, start, span, y, width);
+}
+
+function drawTrace(samples, color, start, span, y, width) {
   const read = (index) => {
     const i = Math.floor(index);
     return samples[i] + (samples[Math.min(i + 1, samples.length - 1)] - samples[i]) * (index - i);
   };
-  pen.strokeStyle = traceColor;
+  pen.strokeStyle = color;
   pen.lineWidth = 1.5;
   pen.beginPath();
   pen.moveTo(0, y(read(start)));
@@ -564,13 +618,21 @@ function selectPlotChannel(index) {
   if (!capture || index < 0 || index > capture.extraAnalysers.length) return;
   capture.plotIndex = index;
   capture.description = captureDescription(capture.device, capture.track.getSettings(),
-    index + 1);
+    `Ch ${index + 1}`);
   clearMeasurements();
   showCaptureState();
 }
 
-channel2.addEventListener("click", () => {
-  if (capture?.extraAnalysers.length === 1) selectPlotChannel(1 - capture.plotIndex);
+channelButtons.forEach((button, index) => {
+  button.addEventListener("click", () => {
+    if (!capture?.stereoGains.length) return;
+    const visible = capture.visibleChannels[index] = !capture.visibleChannels[index];
+    capture.stereoGains[index].gain.setTargetAtTime(visible ? 1 : 0, context.currentTime, 0.005);
+    const channels = capture.visibleChannels.flatMap((enabled, index) => enabled ? [`Ch ${index + 1}`] : []);
+    capture.description = captureDescription(capture.device, capture.track.getSettings(), channels.join(" + ") || "Off");
+    clearMeasurements();
+    showCaptureState();
+  });
 });
 
 channelSelect.addEventListener("change", () => selectPlotChannel(Number(channelSelect.value)));
@@ -596,7 +658,7 @@ level.addEventListener("input", () => {
 auto.addEventListener("click", () => {
   autoScale = !autoScale;
   auto.setAttribute("aria-pressed", String(autoScale));
-  if (autoScale && samples) measure(samples, sampleRate);
+  if (autoScale && traces.length) showMeasurements();
   drawSoon();
 });
 new ResizeObserver(drawSoon).observe(canvas);
