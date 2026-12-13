@@ -7,7 +7,6 @@ const spectrumCanvas = byId("spectrum");
 const spectrumPen = spectrumCanvas.getContext("2d");
 const run = byId("run");
 const monitor = byId("monitor");
-const effects = byId("effects");
 const stereoChannels = byId("stereo-channels");
 const channelButtons = [byId("channel-1"), byId("channel-2")];
 const offsetControl = byId("ch2-offset-control");
@@ -21,18 +20,6 @@ const scale = byId("scale");
 const level = byId("level");
 const auto = byId("auto");
 const triggerState = byId("trigger-state");
-const media = navigator.mediaDevices;
-const AudioContext = window.AudioContext || window.webkitAudioContext;
-const audio = {
-  sampleRate: { ideal: 48000 },
-  channelCount: { ideal: 1 },
-  autoGainControl: false,
-  noiseSuppression: false,
-  echoCancellation: false,
-};
-
-const builtIn = /built[ -]?in|\binternal\b|^(?:apple )?(?:iphone|ipad|macbook)\b/i;
-const pico = /\busb mic scope\b/i;
 const stereoToneInput = /\busb mic scope stereo\b/i;
 const stereoAdcInput = /\busb mic scope adc 2ch\b/i;
 const sixChannelInput = /\busb mic scope 6ch\b/i;
@@ -41,9 +28,6 @@ const channelColors = ["#ffe15a", "#ff7070", "#71dcff", "#cf9aff", "#94df7c", "#
 const spectrumColors = ["#65dcff", "#d397ff"];
 // The ADC firmware maps half of its nominal 3.3 V reference to one PCM full scale.
 const adcVoltsPerFS = 3.3 / 2;
-const isUSB = (label) => pico.test(label) || /\busb\b/i.test(label);
-const isInternal = (label) => builtIn.test(label) && !pico.test(label);
-const selectable = (device) => !isInternal(device.label);
 let devices = [];
 let deviceList = "";
 let manual;
@@ -55,7 +39,6 @@ let failure;
 let capture;
 let probeStream;
 let context;
-let effectsModule;
 let traces = [];
 let spectra = [];
 let sampleRate;
@@ -66,38 +49,10 @@ let automaticOffset = true;
 let channel2Peak = 0;
 let lastMeasurement = -Infinity;
 let frame = 0;
-const retryableInputErrors = new Set(["NotReadableError", "AbortError", "NotFoundError"]);
 const captureWanted = () => activePage && !document.hidden && wanted;
-const waitForRoute = () => new Promise((resolve) => setTimeout(resolve, 350));
-
-function setSession(type) {
-  try {
-    if (navigator.audioSession) navigator.audioSession.type = type;
-  } catch {
-    // AudioSession is optional and its types vary between browsers.
-  }
-}
-
-function openStream(deviceId, channels = 1) {
-  setSession("auto");
-  return media.getUserMedia({
-    audio: deviceId ? { ...audio, channelCount: { ideal: channels }, deviceId: { exact: deviceId } } : audio,
-  });
-}
-
-function stopStream(stream) {
-  for (const track of stream.getTracks()) track.stop();
-}
-
-function resetSession() {
-  setSession("playback");
-  setSession("auto");
-}
-
 async function closeContext() {
   const idle = context;
   context = undefined;
-  effectsModule = undefined;
   if (!idle) return;
   idle.removeEventListener("statechange", showCaptureState);
   await idle.close().catch(() => {});
@@ -122,11 +77,6 @@ function release(freeze = false) {
   old.analyser.disconnect();
   for (const analyser of old.extraAnalysers) analyser.disconnect();
   old.monitorOutput.disconnect();
-  old.monitorSource.disconnect();
-  old.monitorSplitter?.disconnect();
-  old.monitorMerger?.disconnect();
-  old.effectsNode?.disconnect();
-  old.effectsNode?.port.close();
   for (const gain of old.stereoGains) gain.disconnect();
   old.stereoOutput?.disconnect();
   old.silentPlot?.disconnect();
@@ -140,9 +90,6 @@ function updateButton() {
   run.textContent = capture && context?.state === "running" ? "Stop" : traces.length && !wanted ? "Run" : "Start";
   monitor.disabled = !capture || context?.state !== "running";
   monitor.setAttribute("aria-pressed", String(capture?.monitoring === true));
-  effects.disabled = !capture || !context?.audioWorklet || context.state !== "running" || !!capture.effectsLoading;
-  effects.setAttribute("aria-pressed", String(capture?.effectsEnabled === true));
-  effects.textContent = capture?.effectsLoading ? "FX…" : "FX";
   stereoChannels.hidden = !capture?.stereoGains.length;
   offsetControl.hidden = !capture?.stereoGains.length && !traces.some(({ movable }) => movable);
   channelButtons.forEach((button, index) => {
@@ -174,22 +121,6 @@ function showCaptureState() {
     return;
   }
   clearMeasurements();
-}
-
-async function listInputs() {
-  const all = await media.enumerateDevices();
-  return all.filter(({ kind, deviceId }) =>
-    kind === "audioinput" && deviceId && deviceId !== "default" && deviceId !== "communications");
-}
-
-function chooseDevice() {
-  const choices = devices.filter(selectable);
-  if (!manual) {
-    return choices.find(({ label }) => pico.test(label)) || choices.find(({ label }) => isUSB(label));
-  }
-  const matchingLabel = choices.filter(({ label }) => label && label === manual.label);
-  return choices.find(({ deviceId }) => deviceId === manual.deviceId) ||
-    (matchingLabel.length === 1 ? matchingLabel[0] : undefined);
 }
 
 function showInputs(device) {
@@ -240,12 +171,6 @@ function setVoltageScale(device) {
   showTriggerLevel();
 }
 
-function trackMatches(track, device) {
-  const { deviceId } = track.getSettings();
-  return !isInternal(track.label) &&
-    (deviceId ? deviceId === device.deviceId : !!device.label && track.label === device.label);
-}
-
 async function startInput(device, probeStream) {
   const stereo = stereoToneInput.test(device.label) || stereoAdcInput.test(device.label);
   const channelCount = sixChannelInput.test(device.label) ? 6 : stereo ? 2 : 1;
@@ -276,7 +201,6 @@ async function startInput(device, probeStream) {
       time.value = Array.from(time.options).filter((option) => !option.disabled).at(-1).value;
     }
     const splitter = context.createChannelSplitter(Math.max(2, channelCount));
-    const monitorSource = context.createGain();
     const monitorOutput = context.createGain();
     monitorOutput.gain.value = 0;
     monitorOutput.connect(context.destination);
@@ -287,14 +211,14 @@ async function startInput(device, probeStream) {
     if (firstChannel) {
       // Take channel 1 directly to avoid attenuation from downmixing.
       splitter.connect(analyser, 0);
-      if (channelCount !== 2) analyser.connect(monitorSource);
+      if (channelCount !== 2) analyser.connect(monitorOutput);
     } else {
       analyser.channelCount = 1;
       analyser.channelCountMode = "explicit";
       silentPlot = context.createGain();
       silentPlot.gain.value = 0;
       source.connect(analyser).connect(silentPlot).connect(context.destination);
-      splitter.connect(monitorSource, 0);
+      splitter.connect(monitorOutput, 0);
     }
     const extraAnalysers = [];
     if (channelCount > 1) {
@@ -306,21 +230,14 @@ async function startInput(device, probeStream) {
         extraAnalysers.push(extra);
       }
     }
-    let stereoOutput, monitorSplitter, monitorMerger;
-    let monitorBus = monitorOutput;
+    let stereoOutput;
     const stereoGains = [];
     if (channelCount === 2) {
       stereoOutput = context.createChannelMerger(2);
-      stereoOutput.connect(monitorSource);
-      monitorSplitter = context.createChannelSplitter(2);
-      monitorMerger = context.createChannelMerger(2);
-      monitorMerger.connect(monitorOutput);
-      monitorBus = monitorSplitter;
+      stereoOutput.connect(monitorOutput);
       [analyser, extraAnalysers[0]].forEach((channel, index) => {
         const gain = context.createGain();
-        channel.connect(stereoOutput, 0, index);
-        monitorSplitter.connect(gain, index);
-        gain.connect(monitorMerger, 0, index);
+        channel.connect(gain).connect(stereoOutput, 0, index);
         stereoGains.push(gain);
       });
     } else if (extraAnalysers.length) {
@@ -329,7 +246,6 @@ async function startInput(device, probeStream) {
       silentPlot.connect(context.destination);
       for (const extra of extraAnalysers) extra.connect(silentPlot);
     }
-    monitorSource.connect(monitorBus);
     clearMeasurements();
     setVoltageScale(device);
     automaticOffset = true;
@@ -337,7 +253,6 @@ async function startInput(device, probeStream) {
     showOffset();
     capture = {
       device, stream, track, source, splitter, analyser, extraAnalysers, monitorOutput, silentPlot,
-      monitorSource, monitorBus, monitorSplitter, monitorMerger,
       stereoOutput, stereoGains,
       visibleChannels: [true, true],
       monitoring: false,
@@ -386,7 +301,7 @@ async function refreshInputs({ probe = false, retry = false } = {}) {
     status.textContent = "USB input disconnected or rerouted.";
     updateButton();
   }
-  let device = chooseDevice();
+  let device = chooseDevice(devices, manual);
   showInputs(device);
   if (!wanted || capture) return;
   if (failure && (!failure.deviceId || failure.deviceId === device?.deviceId || !devices.length)) return;
@@ -416,12 +331,12 @@ async function refreshInputs({ probe = false, retry = false } = {}) {
       if (!activePage || document.hidden || !wanted) return;
       permission = "granted";
       devices = await listInputs();
-      device = chooseDevice();
+      device = chooseDevice(devices, manual);
       if (!device && navigator.audioSession) {
         await waitForRoute();
         if (!activePage || document.hidden || !wanted) return;
         devices = await listInputs();
-        device = chooseDevice();
+        device = chooseDevice(devices, manual);
       }
     }
     if (!activePage || document.hidden || !wanted) return;
@@ -476,29 +391,6 @@ function measure(data) {
     sum += value * value;
   }
   return { min, max, peak: max - min, rms: Math.sqrt(sum / data.length) };
-}
-
-function frequencyLabel(hz) {
-  return hz ? `${hz.toFixed(hz < 100 ? 1 : 0)} Hz` : "—";
-}
-
-function findPeaks(bins, rate) {
-  const strongest = [];
-  for (let bin = 1; bin < bins.length; bin++) {
-    const level = bins[bin];
-    const left = bins[bin - 1], right = bins[bin + 1] ?? -Infinity;
-    if (level <= -135 || level < left || level <= right) continue;
-    const index = strongest.findIndex((peak) => peak.level < level);
-    if (index >= 0) strongest.splice(index, 0, { bin, level });
-    else if (strongest.length < 6) strongest.push({ bin, level });
-    if (strongest.length > 6) strongest.pop();
-  }
-  return strongest.filter(({ level }) => level >= strongest[0].level - 32).map(({ bin, level }) => {
-    const left = bins[bin - 1], right = bins[bin + 1];
-    const curve = left - 2 * level + right;
-    const delta = Number.isFinite(curve) && curve < 0 ? 0.5 * (left - right) / curve : 0;
-    return { bin, level, frequency: (bin + delta) * rate / (2 * bins.length) };
-  });
 }
 
 function offsetDivisions(divisionScale = Number(scale.value)) {
@@ -781,66 +673,7 @@ monitor.addEventListener("click", () => {
   if (!capture || context?.state !== "running") return;
   capture.monitoring = !capture.monitoring;
   capture.monitorOutput.gain.setTargetAtTime(capture.monitoring ? 1 : 0, context.currentTime, 0.005);
-  updateEffectsMix(capture);
   updateButton();
-});
-
-function updateEffectsMix(state) {
-  const mix = state.effectsNode?.parameters.get("mix");
-  if (!mix) return;
-  const now = context.currentTime;
-  mix.cancelScheduledValues(now);
-  mix.setValueAtTime(mix.value, now);
-  mix.linearRampToValueAtTime(state.monitoring && state.effectsEnabled ? 1 : 0, now + 0.02);
-}
-
-effects.addEventListener("click", async () => {
-  if (effects.disabled) return;
-  const state = capture;
-  const audioContext = context;
-  if (state.effectsNode) {
-    state.effectsEnabled = !state.effectsEnabled;
-    updateEffectsMix(state);
-    updateButton();
-    return;
-  }
-  state.effectsLoading = true;
-  updateButton();
-  try {
-    effectsModule ??= audioContext.audioWorklet.addModule("monitor-effects.js?v=1");
-    await effectsModule;
-    if (capture !== state || context !== audioContext) return;
-    const channels = state.stereoGains.length || 1;
-    const node = new AudioWorkletNode(audioContext, "monitor-effects", {
-      channelCount: channels,
-      channelCountMode: "explicit",
-      channelInterpretation: "discrete",
-      outputChannelCount: [channels],
-      processorOptions: { channels },
-    });
-    node.onprocessorerror = () => {
-      if (capture !== state) return;
-      state.monitorSource.disconnect(node);
-      node.disconnect();
-      node.port.close();
-      state.monitorSource.connect(state.monitorBus);
-      state.effectsNode = undefined;
-      state.effectsEnabled = false;
-      updateButton();
-      status.textContent = "FX unavailable. Monitor is dry.";
-    };
-    state.monitorSource.disconnect(state.monitorBus);
-    state.monitorSource.connect(node).connect(state.monitorBus);
-    state.effectsNode = node;
-    state.effectsEnabled = true;
-    updateEffectsMix(state);
-  } catch {
-    if (context === audioContext) effectsModule = undefined;
-    if (capture === state) status.textContent = "FX unavailable. Monitor is dry.";
-  } finally {
-    state.effectsLoading = false;
-    if (capture === state) updateButton();
-  }
 });
 
 function selectPlotChannel(index) {

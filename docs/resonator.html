@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>EMF Resonator Lab</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css?v=0.4.0">
+  <link rel="stylesheet" href="resonator.css?v=1">
+  <script src="audio-common.js?v=1" defer></script>
+  <script src="resonator.js?v=1" type="module"></script>
+</head>
+<body>
+  <main class="lab" aria-label="EMF Resonator Lab">
+    <header>
+      <button id="run" type="button">Start</button>
+      <button id="bypass" type="button" aria-pressed="false">Bypass</button>
+      <a href="./" class="lab-home">Scope</a>
+      <select id="device" aria-label="Audio input" hidden></select>
+      <p id="status" role="status">Connect a USB microphone, then tap Start.</p>
+    </header>
+    <section class="lab-spectrum" aria-label="Spectrum">
+      <div class="lab-spectrum-bar">
+        <select id="spectrum-view" aria-label="Spectrum source">
+          <option value="both">Input + Output</option>
+          <option value="input">Input</option>
+          <option value="output">Output</option>
+        </select>
+        <select id="axis" aria-label="Frequency axis">
+          <option value="log">Log</option>
+          <option value="linear">Linear</option>
+        </select>
+        <span id="overlay-key">Resonators</span>
+      </div>
+      <div class="lab-graph">
+        <canvas id="lab-spectrum" role="img" aria-label="Input and output frequency spectra and filter frequencies"></canvas>
+      </div>
+    </section>
+    <div class="lab-tabs" role="tablist" aria-label="DSP mode">
+      <button id="tab-musical" type="button" role="tab" aria-controls="mode-controls" aria-selected="true">Musical</button>
+      <button id="tab-fold" type="button" role="tab" aria-controls="mode-controls" aria-selected="false" tabindex="-1">Fold</button>
+      <button id="tab-vocoder" type="button" role="tab" aria-controls="mode-controls" aria-selected="false" tabindex="-1">Vocoder</button>
+      <button id="tab-custom" type="button" role="tab" aria-controls="mode-controls" aria-selected="false" tabindex="-1">Custom</button>
+    </div>
+    <section id="mode-controls" class="lab-controls" role="tabpanel" aria-labelledby="tab-musical"></section>
+    <section id="global-controls" class="lab-controls" aria-label="Global controls"></section>
+  </main>
+</body>
+</html>

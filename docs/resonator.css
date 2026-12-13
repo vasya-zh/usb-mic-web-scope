@@ -1,0 +1,77 @@
+.lab {
+  height: 100dvh;
+  min-height: 0;
+  max-width: 62rem;
+  grid-template: auto minmax(7rem, 1fr) auto auto auto / minmax(0, 1fr);
+  gap: 0.4rem;
+  padding: max(0.4rem, env(safe-area-inset-top)) max(0.55rem, env(safe-area-inset-right))
+           max(0.4rem, env(safe-area-inset-bottom)) max(0.55rem, env(safe-area-inset-left));
+}
+
+.lab header { grid-template-columns: auto auto minmax(0, 1fr); align-items: center; }
+.lab #device { grid-column: 1 / -1; max-width: none; }
+.lab #status { grid-area: auto / 1 / auto / -1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lab-home { justify-self: end; padding: 0.65rem; color: var(--trace); font-size: 0.85rem; }
+.lab button { font-size: 0.9rem; }
+.lab select { font-size: 1rem; }
+.lab-spectrum {
+  display: grid;
+  min-height: 0;
+  grid-template-rows: auto minmax(0, 1fr);
+  border: 1px solid var(--border);
+  border-radius: 0.45rem;
+  background: #10191c;
+  overflow: hidden;
+}
+.lab-spectrum-bar { display: flex; align-items: center; gap: 0.35rem; padding: 0.25rem 0.4rem 0; }
+.lab-spectrum-bar select { min-height: 36px; }
+#overlay-key { margin-left: auto; font-size: 0.72rem; color: #eab96f; text-align: right; }
+.lab-graph { position: relative; min-height: 0; }
+.lab-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.35rem; }
+.lab-tabs button { padding-inline: 0.15rem; }
+.lab-tabs [aria-selected="true"] { border-color: var(--trace); color: var(--trace); }
+.lab-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.1rem 0.6rem; }
+.lab-controls label { display: grid; min-width: 0; color: var(--muted); font-size: 0.75rem; }
+.lab-controls label > span { display: flex; gap: 0.2rem; justify-content: space-between; }
+.lab-controls output { color: #eab96f; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.lab-controls input { height: 32px; width: 100%; margin: 0; accent-color: var(--trace); }
+.lab-controls select { min-height: 32px; width: 100%; padding-block: 0; }
+#global-controls { border-top: 1px solid var(--border); padding-top: 0.25rem; }
+
+@media (min-width: 40rem) {
+  .lab-controls { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (max-height: 38rem) and (orientation: portrait) {
+  .lab { gap: 0.25rem; }
+  #global-controls { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .lab-controls input, .lab-controls select { height: 29px; min-height: 29px; }
+}
+@media (max-height: 30rem) and (orientation: landscape) {
+  .lab {
+    grid-template: auto auto auto minmax(0, 1fr) / minmax(0, 1fr) minmax(15rem, 0.85fr);
+    gap: 0.3rem;
+  }
+  .lab header {
+    grid-area: 1 / 1 / 2 / -1;
+    grid-template-columns: auto auto minmax(0, 1fr) minmax(0, 1fr) auto;
+    gap: 0.3rem;
+  }
+  .lab #device { grid-area: 1 / 3; }
+  .lab #status { grid-area: 1 / 4; }
+  .lab-home { grid-area: 1 / 5; }
+  .lab-spectrum { grid-area: 2 / 1 / -1 / 2; }
+  .lab-tabs, .lab-controls { grid-column: 2; }
+  .lab-tabs button { min-height: 36px; }
+  .lab-controls {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    align-self: start;
+    column-gap: 0.3rem;
+  }
+  .lab-controls label { font-size: 0.6875rem; }
+  .lab-controls label > span { display: block; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .lab-controls output { margin-left: 0.2rem; }
+  .lab-controls input, .lab-controls select { height: 27px; min-height: 27px; }
+  .lab-controls select { font-size: 0.875rem; }
+}
+
+.bank-draggable { cursor: ew-resize; touch-action: none; }

@@ -27,15 +27,14 @@ main {
 
 header {
   display: grid;
-  grid-template-columns: auto auto auto minmax(0, 1fr) auto;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
   gap: 0.4rem 0.65rem;
 }
 
 #run { min-width: 5rem; border-color: var(--trace); color: var(--trace); }
-#effects { min-width: 44px; }
 #device { width: 100%; }
-#build-info {
-  grid-area: 1 / 5;
+#build-panel {
+  grid-area: 1 / 4;
   justify-self: end;
   align-self: start;
   color: var(--muted);
@@ -129,13 +128,6 @@ canvas { position: absolute; width: 100%; height: 100%; display: block; }
   #device { grid-column: 1 / -1; }
 }
 
-@media (max-width: 24rem) {
-  header { column-gap: 0.35rem; }
-  #run { min-width: 4rem; }
-  #monitor { padding-inline: 0.4rem; font-size: 0.875rem; }
-  #build-info { font-size: 0.625rem; }
-}
-
 @media (orientation: portrait) and (max-height: 40rem) {
   main {
     grid-template-rows: auto minmax(9.75rem, 1fr) auto auto;
@@ -149,10 +141,10 @@ canvas { position: absolute; width: 100%; height: 100%; display: block; }
     grid-template-rows: auto minmax(calc(10rem + 2px), 1fr) auto;
     row-gap: 0.45rem;
   }
-  header { grid-column: 1 / -1; grid-template-columns: auto auto auto minmax(0, max-content) minmax(0, 1fr) auto; align-items: center; }
+  header { grid-column: 1 / -1; grid-template-columns: auto auto minmax(0, max-content) minmax(0, 1fr) auto; align-items: center; }
   #device { max-width: min(14rem, 23vw); }
-  #build-info { grid-area: 1 / 6; }
-  #status { grid-area: 1 / 5; }
+  #build-panel { grid-area: 1 / 5; }
+  #status { grid-area: 1 / 4; }
   .plot { grid-column: 1; grid-row: 2; }
   .metrics { grid-column: 1; grid-row: 3; }
   .metrics div { padding-block: 0.3rem; line-height: 1.15; }
@@ -163,6 +155,13 @@ canvas { position: absolute; width: 100%; height: 100%; display: block; }
 
 @media (orientation: landscape) and (min-width: 34rem) and (max-width: 40rem) {
   main { grid-template-columns: minmax(0, 1fr) 13rem; }
-  #device { max-width: 21vw; }
   #status { font-size: 0.75rem; line-height: 1.15; }
+}
+
+.lab-link { display: block; color: var(--trace); font: 0.75rem system-ui, sans-serif; text-align: right; }
+#build-info { font: inherit; }
+
+@media (orientation: landscape) and (max-width: 40rem) {
+  .lab-link { font-size: 0.6875rem; }
+  .lab-link span { display: none; }
 }
