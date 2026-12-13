@@ -7,6 +7,7 @@ const spectrumCanvas = byId("spectrum");
 const spectrumPen = spectrumCanvas.getContext("2d");
 const run = byId("run");
 const monitor = byId("monitor");
+const effects = byId("effects");
 const stereoChannels = byId("stereo-channels");
 const channelButtons = [byId("channel-1"), byId("channel-2")];
 const offsetControl = byId("ch2-offset-control");
@@ -54,6 +55,7 @@ let failure;
 let capture;
 let probeStream;
 let context;
+let effectsModule;
 let traces = [];
 let spectra = [];
 let sampleRate;
@@ -95,6 +97,7 @@ function resetSession() {
 async function closeContext() {
   const idle = context;
   context = undefined;
+  effectsModule = undefined;
   if (!idle) return;
   idle.removeEventListener("statechange", showCaptureState);
   await idle.close().catch(() => {});
@@ -119,6 +122,11 @@ function release(freeze = false) {
   old.analyser.disconnect();
   for (const analyser of old.extraAnalysers) analyser.disconnect();
   old.monitorOutput.disconnect();
+  old.monitorSource.disconnect();
+  old.monitorSplitter?.disconnect();
+  old.monitorMerger?.disconnect();
+  old.effectsNode?.disconnect();
+  old.effectsNode?.port.close();
   for (const gain of old.stereoGains) gain.disconnect();
   old.stereoOutput?.disconnect();
   old.silentPlot?.disconnect();
@@ -132,6 +140,9 @@ function updateButton() {
   run.textContent = capture && context?.state === "running" ? "Stop" : traces.length && !wanted ? "Run" : "Start";
   monitor.disabled = !capture || context?.state !== "running";
   monitor.setAttribute("aria-pressed", String(capture?.monitoring === true));
+  effects.disabled = !capture || !context?.audioWorklet || context.state !== "running" || !!capture.effectsLoading;
+  effects.setAttribute("aria-pressed", String(capture?.effectsEnabled === true));
+  effects.textContent = capture?.effectsLoading ? "FX…" : "FX";
   stereoChannels.hidden = !capture?.stereoGains.length;
   offsetControl.hidden = !capture?.stereoGains.length && !traces.some(({ movable }) => movable);
   channelButtons.forEach((button, index) => {
@@ -265,6 +276,7 @@ async function startInput(device, probeStream) {
       time.value = Array.from(time.options).filter((option) => !option.disabled).at(-1).value;
     }
     const splitter = context.createChannelSplitter(Math.max(2, channelCount));
+    const monitorSource = context.createGain();
     const monitorOutput = context.createGain();
     monitorOutput.gain.value = 0;
     monitorOutput.connect(context.destination);
@@ -275,14 +287,14 @@ async function startInput(device, probeStream) {
     if (firstChannel) {
       // Take channel 1 directly to avoid attenuation from downmixing.
       splitter.connect(analyser, 0);
-      if (channelCount !== 2) analyser.connect(monitorOutput);
+      if (channelCount !== 2) analyser.connect(monitorSource);
     } else {
       analyser.channelCount = 1;
       analyser.channelCountMode = "explicit";
       silentPlot = context.createGain();
       silentPlot.gain.value = 0;
       source.connect(analyser).connect(silentPlot).connect(context.destination);
-      splitter.connect(monitorOutput, 0);
+      splitter.connect(monitorSource, 0);
     }
     const extraAnalysers = [];
     if (channelCount > 1) {
@@ -294,14 +306,21 @@ async function startInput(device, probeStream) {
         extraAnalysers.push(extra);
       }
     }
-    let stereoOutput;
+    let stereoOutput, monitorSplitter, monitorMerger;
+    let monitorBus = monitorOutput;
     const stereoGains = [];
     if (channelCount === 2) {
       stereoOutput = context.createChannelMerger(2);
-      stereoOutput.connect(monitorOutput);
+      stereoOutput.connect(monitorSource);
+      monitorSplitter = context.createChannelSplitter(2);
+      monitorMerger = context.createChannelMerger(2);
+      monitorMerger.connect(monitorOutput);
+      monitorBus = monitorSplitter;
       [analyser, extraAnalysers[0]].forEach((channel, index) => {
         const gain = context.createGain();
-        channel.connect(gain).connect(stereoOutput, 0, index);
+        channel.connect(stereoOutput, 0, index);
+        monitorSplitter.connect(gain, index);
+        gain.connect(monitorMerger, 0, index);
         stereoGains.push(gain);
       });
     } else if (extraAnalysers.length) {
@@ -310,6 +329,7 @@ async function startInput(device, probeStream) {
       silentPlot.connect(context.destination);
       for (const extra of extraAnalysers) extra.connect(silentPlot);
     }
+    monitorSource.connect(monitorBus);
     clearMeasurements();
     setVoltageScale(device);
     automaticOffset = true;
@@ -317,6 +337,7 @@ async function startInput(device, probeStream) {
     showOffset();
     capture = {
       device, stream, track, source, splitter, analyser, extraAnalysers, monitorOutput, silentPlot,
+      monitorSource, monitorBus, monitorSplitter, monitorMerger,
       stereoOutput, stereoGains,
       visibleChannels: [true, true],
       monitoring: false,
@@ -760,7 +781,66 @@ monitor.addEventListener("click", () => {
   if (!capture || context?.state !== "running") return;
   capture.monitoring = !capture.monitoring;
   capture.monitorOutput.gain.setTargetAtTime(capture.monitoring ? 1 : 0, context.currentTime, 0.005);
+  updateEffectsMix(capture);
   updateButton();
+});
+
+function updateEffectsMix(state) {
+  const mix = state.effectsNode?.parameters.get("mix");
+  if (!mix) return;
+  const now = context.currentTime;
+  mix.cancelScheduledValues(now);
+  mix.setValueAtTime(mix.value, now);
+  mix.linearRampToValueAtTime(state.monitoring && state.effectsEnabled ? 1 : 0, now + 0.02);
+}
+
+effects.addEventListener("click", async () => {
+  if (effects.disabled) return;
+  const state = capture;
+  const audioContext = context;
+  if (state.effectsNode) {
+    state.effectsEnabled = !state.effectsEnabled;
+    updateEffectsMix(state);
+    updateButton();
+    return;
+  }
+  state.effectsLoading = true;
+  updateButton();
+  try {
+    effectsModule ??= audioContext.audioWorklet.addModule("monitor-effects.js?v=1");
+    await effectsModule;
+    if (capture !== state || context !== audioContext) return;
+    const channels = state.stereoGains.length || 1;
+    const node = new AudioWorkletNode(audioContext, "monitor-effects", {
+      channelCount: channels,
+      channelCountMode: "explicit",
+      channelInterpretation: "discrete",
+      outputChannelCount: [channels],
+      processorOptions: { channels },
+    });
+    node.onprocessorerror = () => {
+      if (capture !== state) return;
+      state.monitorSource.disconnect(node);
+      node.disconnect();
+      node.port.close();
+      state.monitorSource.connect(state.monitorBus);
+      state.effectsNode = undefined;
+      state.effectsEnabled = false;
+      updateButton();
+      status.textContent = "FX unavailable. Monitor is dry.";
+    };
+    state.monitorSource.disconnect(state.monitorBus);
+    state.monitorSource.connect(node).connect(state.monitorBus);
+    state.effectsNode = node;
+    state.effectsEnabled = true;
+    updateEffectsMix(state);
+  } catch {
+    if (context === audioContext) effectsModule = undefined;
+    if (capture === state) status.textContent = "FX unavailable. Monitor is dry.";
+  } finally {
+    state.effectsLoading = false;
+    if (capture === state) updateButton();
+  }
 });
 
 function selectPlotChannel(index) {

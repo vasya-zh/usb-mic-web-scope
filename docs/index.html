@@ -6,17 +6,18 @@
   <meta name="color-scheme" content="dark">
   <title>USB Mic Scope</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="style.css?v=0.3.0">
-  <script src="app.js?v=0.3.0" defer></script>
+  <link rel="stylesheet" href="style.css?v=0.3.1">
+  <script src="app.js?v=0.3.1" defer></script>
 </head>
 <body>
   <main>
     <header>
       <button id="run" type="button" disabled>Start</button>
       <button id="monitor" type="button" aria-pressed="false" disabled>Monitor</button>
+      <button id="effects" type="button" aria-label="Musical effects for Monitor" aria-pressed="false" disabled>FX</button>
       <select id="device" aria-label="Audio input" hidden></select>
       <!-- Stamp the source commit when bumping the asset version above. -->
-      <small id="build-info" title="Web version and source commit">v0.3.0 · 8c3ff8e</small>
+      <small id="build-info" title="Web version and source commit">v0.3.1</small>
       <p id="status" role="status">Checking audio inputs…</p>
     </header>
 
